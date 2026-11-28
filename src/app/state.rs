@@ -16,7 +16,10 @@ use crate::app::{ip_sort_key, ChatApp, ChatMode, ThemePref};
 impl ChatApp {
     /// 起引擎、灌已有设备、回溯历史。只能在 UI 线程上调一次。
     pub(super) fn bootstrap() -> Self {
-        let mut app = Self::from_engine(&Engine::start(Config::load()));
+        // 照原版启动即注册系统右键菜单（mUtils::setFileAssociation(config.contextMenu)）
+        let config = Config::load();
+        crate::utils::shell_menu::set_file_association(config.context_menu);
+        let mut app = Self::from_engine(&Engine::start(config));
         // 一启动就把已有设备建好会话，侧栏不会空着
         let snapshot = app.devices.clone();
         for device in snapshot {

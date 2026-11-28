@@ -3,6 +3,7 @@
 pub mod clipboard;
 pub mod pick;
 pub mod public_ip;
+pub mod shell_menu;
 pub mod single_instance;
 pub mod trace_log;
 pub mod update;

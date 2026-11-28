@@ -1,6 +1,7 @@
 //! 启动装配：建窗口、装托盘、拉起网络泵与缩略图泵，最后挂上各事件回调。
 
 use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -24,12 +25,9 @@ pub fn run() {
     crate::utils::trace_log::init();
     crate::utils::trace_log::install_panic_hook();
     crate::utils::trace_log::trace("run: start");
-    // 单实例守卫：对应 C++ 版 `main.cpp` 的 `QLocalServer` 占坑——第二次启动不再起第二套
-    // 界面，而是（Windows 上）唤起已在跑的那个窗口后直接退出。占坑资源在 `acquire` 内部
-    // 故意持有到进程结束，这里无需再管。放在最前：早于建窗，才能确保本进程自己那扇窗还没起。
-    if let crate::utils::single_instance::Outcome::AlreadyRunning = crate::utils::single_instance::acquire() {
-        return;
-    }
+    // 单实例仲裁已提前到 `main.rs` 的 `windui::claim_instance`（早于 run()）：二次实例在那里
+    // 就把 argv 转交给首实例并退出，这里不再做任何守卫。旧的 utils::single_instance 与新机制
+    // 并存会双重仲裁，故已移除调用（文件保留未删，避免无谓扩大 diff）。
     let state = Rc::new(RefCell::new(ChatApp::bootstrap()));
     // 信号是线程局部的，必须在建窗之前、UI 线程之上造好
     let ui = Ui::new(&state.borrow());
@@ -93,6 +91,46 @@ pub fn run() {
         move |ctx, message| pump.dispatch(ctx, message)
     });
     *pump.tx.borrow_mut() = Some(tx.clone());
+
+    // 系统右键菜单（utils::shell_menu）以 `"<exe>" "%1"` 启动本程序：首实例已在跑时，二次进程
+    // 在 `main.rs` 的 `claim_instance` 处把 argv 转发进这个回调（UI 线程），等价原版 Qt 的
+    // `QLocalServer` 转发 + `showDeviceSelecter`。app_id 必须与 main.rs 的 claim 完全一致。
+    // argv[0] 是 exe 自身路径，真正的文件参数从下标 1 起；筛掉不存在的路径后非空才发——
+    // 与拖放/文件选择框同走 `Msg::SendPaths`（Merged 模式弹设备选择器，同一条路）。回调
+    // 返回后框架自动把主窗带到前台（窗口收在托盘里也适用），无需手写激活代码。
+    let si_tx = tx.clone();
+    app = app.single_instance("LANShare-RS", move |argv| {
+        crate::utils::trace_log::trace(&format!(
+            "single_instance: 收到二次实例转发，argv {} 条",
+            argv.len()
+        ));
+        let paths: Vec<PathBuf> = argv
+            .into_iter()
+            .skip(1)
+            .map(PathBuf::from)
+            .filter(|p| p.exists())
+            .collect();
+        if !paths.is_empty() {
+            let _ = si_tx.send(Msg::SendPaths(paths));
+        }
+    });
+
+    // 冷启动带参：本进程就是首实例时（LANShare 未运行就点了右键菜单），没有二次实例来
+    // 转发，直接用本进程自己的 argv 触发同一条发送流程——对应原版 main.cpp:132-152 的
+    // argc>1 直弹分支。run() 之前发的消息由框架排队，事件循环启动后统一派发（与更新
+    // 检查回包同一条通道）。用 args_os 免去非 UTF-8 参数的 panic 风险。
+    let cold_paths: Vec<PathBuf> = std::env::args_os()
+        .skip(1)
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+        .collect();
+    if !cold_paths.is_empty() {
+        crate::utils::trace_log::trace(&format!(
+            "冷启动自带 {} 个文件参数，直接触发发送流程",
+            cold_paths.len()
+        ));
+        let _ = tx.send(Msg::SendPaths(cold_paths));
+    }
 
     // 启动就查一次更新，对应原版 `LANShareWindow` 构造末尾那句 `UpdateChecker::check(this, false)`。
     // 自动档不拦住人：没新版、新版是用户拒过的那一版、或者根本连不上服务器，都一声不吭；

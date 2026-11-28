@@ -185,12 +185,14 @@ version-code = 2601115   # 前四位 YYMM + 末三位流水
 | `open_web_service` | `false` | 网页客户端免授权 |
 | `use_internal_image_preview` | `true` | 点图片走内置预览器，关掉退回系统默认程序 |
 | `hide_on_close` | `true` | 关窗收进托盘后台常驻，**改动要重启才生效** |
+| `contextMenu` | `true` | 资源管理器右键菜单「通过LANShare发送」（文件与文件夹两键都写 HKCU，开关保存后立即生效） |
 | `force_version` | `-1` | 用户在更新提示上点过「不更新」的那个数值版本 |
 | `allow_same_host_test` | `false` | 放行自己发的包，方便同机开两个实例互传 |
 
 ## 与 Qt 原版的差异
 
 - **远程媒体控制未接** — 静音 / 恢复音量的命令字与配置项都留着，收到即忽略（`manager/udp.rs`）
+- **右键菜单两个键都写 HKCU** — 原版文件夹菜单写 `HKCR\Directory`（合并视图、实际落 HKLM，要管理员权限）；这里文件与文件夹统一写 `HKCU\Software\Classes`，普通权限即可生效
 - **更新说明折成纯文本** — 服务端 `updateContent` 是整页 HTML，windui 没有 HTML 引擎，先折文本再排版
 - **弹框走程序自己的遮罩面板** — 不再起系统模态框，观感与主界面统一
 - **非 Windows 下「图片复制到剪贴板」不可用** — 那条通路是 Win32 的 `CF_DIB`，其他平台返回 `Unsupported`

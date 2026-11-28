@@ -84,6 +84,10 @@ impl ChatApp {
         if paths.is_empty() {
             return;
         }
+        crate::utils::trace_log::trace(&format!(
+            "send_paths: {} 个路径进入发送流程",
+            paths.len()
+        ));
         match self.mode {
             ChatMode::Merged => self.open_picker(paths.to_vec()),
             ChatMode::PerDevice => {
@@ -111,6 +115,11 @@ impl ChatApp {
 
     /// 挂起这批待发路径、打开「选择设备发送」。一台设备都没有就没什么可挑的，照旧只提示。
     pub(super) fn open_picker(&mut self, paths: Vec<PathBuf>) {
+        crate::utils::trace_log::trace(&format!(
+            "open_picker: 在线设备 {} 台，挂起 {} 个待发路径，准备弹「选择设备发送」",
+            self.devices.len(),
+            paths.len()
+        ));
         if self.devices.is_empty() {
             self.notice = Some("当前没有在线设备，文件没处发".to_owned());
             self.touch();

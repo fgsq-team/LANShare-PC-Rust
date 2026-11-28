@@ -82,6 +82,9 @@ pub struct Config {
     /// 默认 -1 = 一条也没拒过）。名字是原版留下的，存的其实是「已拒过的最高版本」：
     /// 自动检测遇到不大于它的版本就不再打扰，手动检测不看这一项。
     pub force_version: i64,
+    /// 资源管理器右键菜单「通过LANShare发送」（原版 ini 键名 `contextMenu`，默认开）。
+    /// 注册的是静态 shell verb，写入与注销见 `utils::shell_menu`；只写 HKCU，无需管理员。
+    pub context_menu: bool,
 }
 
 impl Default for Config {
@@ -107,6 +110,7 @@ impl Default for Config {
             use_internal_image_preview: true,
             hide_on_close: true,
             force_version: -1,
+            context_menu: true,
         }
     }
 }
@@ -233,6 +237,7 @@ impl Config {
         config.use_internal_image_preview = read_bool(get("use_internal_image_preview"), true);
         config.hide_on_close = read_bool(get("hide_on_close"), true);
         config.force_version = get("force_version").and_then(|value| value.parse().ok()).unwrap_or(defaults.force_version);
+        config.context_menu = read_bool(get("contextMenu"), true);
         config.theme = get("theme").unwrap_or_default();
         config.font_family = get("font_family").filter(|value| !value.is_empty()).unwrap_or(defaults.font_family);
         config.font_size = get("font_size").and_then(|value| value.parse().ok()).unwrap_or(defaults.font_size);
@@ -262,6 +267,7 @@ impl Config {
         out.push_str(&format!("use_internal_image_preview={}\n", bool_text(self.use_internal_image_preview)));
         out.push_str(&format!("hide_on_close={}\n", bool_text(self.hide_on_close)));
         out.push_str(&format!("force_version={}\n", self.force_version));
+        out.push_str(&format!("contextMenu={}\n", bool_text(self.context_menu)));
         out.push_str(&format!("theme={}\n", self.theme));
         out.push_str(&format!("font_family={}\n", self.font_family));
         out.push_str(&format!("font_size={}\n", self.font_size));

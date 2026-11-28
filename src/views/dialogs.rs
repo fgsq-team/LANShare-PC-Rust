@@ -423,6 +423,7 @@ fn settings_body(ui: &Ui, tx: &Sender<Msg>) -> Element {
                     Element::checkbox("保存聊天记录", ui.f_save_message).width_match(),
                     Element::checkbox("允许与本机重复测试（不跳过自己发的包）", ui.f_same_host).width_match(),
                     Element::checkbox("使用内置预览器打开图片", ui.f_internal_preview).width_match(),
+                    Element::checkbox("在资源管理器右键菜单加「通过LANShare发送」", ui.f_context_menu).width_match(),
                     section("外观"),
                     field_text("字体", ui.f_font_family, "留空用内置字体", false),
                     field_text("字号", ui.f_font_size, "9", true),

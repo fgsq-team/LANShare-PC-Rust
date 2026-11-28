@@ -16,6 +16,8 @@ impl ChatApp {
         }
         self.theme_pref = ThemePref::from_theme(&config.theme);
         self.engine.set_config(config.clone());
+        // 设置保存即重注册/注销右键菜单（对齐原版 updateSetting 的调用时机）
+        crate::utils::shell_menu::set_file_association(config.context_menu);
         self.local = self.engine.refresh_local();
         self.settings = config;
         self.touch();

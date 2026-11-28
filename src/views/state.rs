@@ -561,6 +561,8 @@ pub struct Ui {
     /// 关闭主窗口时收进系统托盘（后台常驻）。图标装不装、关窗转不转隐藏都是构建期
     /// 声明，这一项改完要重启程序才生效。
     pub f_hide_on_close: Signal<bool>,
+    /// 资源管理器右键菜单开关（原版 `contextMenu`）。
+    pub f_context_menu: Signal<bool>,
     pub f_theme: Signal<usize>,
     /// 当前配色档案。气泡里那些按档烘进去的定色不随 `ThemeHandle` 走，主题一换
     /// 就必须整棵重烘，所以把它也做成信号，交给根节点 `host_signal` 重建。
@@ -639,6 +641,7 @@ impl Ui {
             f_same_host: signal(false),
             f_internal_preview: signal(true),
             f_hide_on_close: signal(true),
+            f_context_menu: signal(true),
             f_theme: signal(0usize),
             skin: signal(app.skin()),
         };
@@ -867,6 +870,7 @@ impl Ui {
         put(self.f_same_host, config.allow_same_host_test);
         put(self.f_internal_preview, config.use_internal_image_preview);
         put(self.f_hide_on_close, config.hide_on_close);
+        put(self.f_context_menu, config.context_menu);
         put(self.f_theme, ThemePref::from_theme(&config.theme).index());
     }
 
@@ -883,6 +887,7 @@ impl Ui {
         config.allow_same_host_test = self.f_same_host.get();
         config.use_internal_image_preview = self.f_internal_preview.get();
         config.hide_on_close = self.f_hide_on_close.get();
+        config.context_menu = self.f_context_menu.get();
         config.web_service = self.f_web_service.get();
         config.open_web_service = self.f_open_web_service.get();
         config.theme = ThemePref::from_index(self.f_theme.get()).as_theme().to_owned();
