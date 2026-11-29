@@ -7,6 +7,12 @@
 
 LANShare 桌面端的 Rust 重写：把 Qt Widgets 换成 [windui](https://crates.io/crates/windui) 自绘 UI，网络与协议层逐字节对齐原版 C++（Qt）与 Java（Android）实现。**同一个局域网里的安卓版、Qt 桌面版、网页端可以直接和本程序互通**，无需连互联网。
 
+## 界面预览
+
+| 主窗口 | 设置 |
+|:---:|:---:|
+| ![LANShare-RS 主窗口](img/main-window.png) | ![LANShare-RS 设置](img/settings-window.png) |
+
 ---
 
 ## 功能特性
@@ -84,6 +90,7 @@ LANShare-RS/
 │   ├── theme.rs            # 配色档案、尺寸 token、窗口自适应
 │   └── model.rs            # 设备 / 消息 / 传输的数据模型
 ├── assets/                 # 图标、Material 图标集、内嵌的网页前端、exe 资源
+├── img/                    # README 界面截图
 ├── LANShare/               # Android 原版（对照参考，不参与构建）
 ├── LANShare-PC/            # Qt C++ 原版（对照参考，不参与构建）
 ├── build.rs                # 读 Cargo.toml 注入版本号 + Windows 嵌图标
