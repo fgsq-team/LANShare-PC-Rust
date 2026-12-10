@@ -24,7 +24,7 @@ use crate::theme;
 use crate::theme::Skin;
 use state::{Bubble, Chip, ConvRow, MenuAction, Ui};
 
-/// 根元素：左列表 + 右消息区，上面压八个对话框（接收确认、网页授权、网页二维码、自由复制、选设备发送、设置、关于、更新提示），
+/// 根元素：左列表 + 右消息区，上面压九个对话框（接收确认、网页授权、网页二维码、自由复制、选设备发送、设置、清空所有消息、关于、更新提示），
 /// 整窗接收文件拖放。
 ///
 /// 对话框必须挂在 `stack` 里而不是 `row` 的子节点：`Element::dialog` 自带撑满的遮罩，
@@ -49,6 +49,7 @@ pub fn root(ui: &Ui, tx: &Sender<Msg>, skin: Skin) -> Element {
         .child(dialogs::free_copy(ui, tx))
         .child(dialogs::picker(ui, tx, skin))
         .child(dialogs::settings(ui, tx))
+        .child(dialogs::clear_all(ui, tx))
         .child(dialogs::about(ui, tx))
         .child(dialogs::update(ui, tx))
         .on_drop_files(move |ctx, paths| {
@@ -120,7 +121,7 @@ fn menu_item(action: MenuAction, message: Msg, tx: &Sender<Msg>) -> MenuItem {
         None => item,
     };
     match action {
-        MenuAction::Delete | MenuAction::ClearChat => item.danger(),
+        MenuAction::Delete | MenuAction::ClearChat | MenuAction::ClearAll => item.danger(),
         _ => item,
     }
 }
@@ -135,24 +136,31 @@ pub fn conv_menu(row: &ConvRow, tx: &Sender<Msg>) -> Vec<MenuItem> {
     })
 }
 
-/// 会话标题栏的菜单。`merged` 为合并态时没有「当前会话」可言，改给批量已读 / 刷新 / 设置 / 关于；
+/// 会话标题栏的菜单。`merged` 为合并态时没有「当前会话」可言，改给批量已读 / 清空所有消息 / 刷新 / 设置 / 关于；
 /// `conv` 为 `None`（一台会话都没有）时也不收那两个按号找会话的动作。
 ///
 /// 收掉而不是留个点了没反应的项：菜单项亮着却落空只会让人以为按钮坏了。
 pub fn header_menu(conv: Option<u64>, merged: bool, tx: &Sender<Msg>) -> Vec<MenuItem> {
     if merged {
-        return [MenuAction::MarkAll, MenuAction::Refresh, MenuAction::Settings, MenuAction::About]
-            .into_iter()
-            .map(|action| {
-                let message = match action {
-                    MenuAction::MarkAll => Msg::MarkAll,
-                    MenuAction::Refresh => Msg::Refresh,
-                    MenuAction::About => Msg::OpenAbout,
-                    _ => Msg::OpenSettings,
-                };
-                menu_item(action, message, tx)
-            })
-            .collect();
+        return [
+            MenuAction::MarkAll,
+            MenuAction::ClearAll,
+            MenuAction::Refresh,
+            MenuAction::Settings,
+            MenuAction::About,
+        ]
+        .into_iter()
+        .map(|action| {
+            let message = match action {
+                MenuAction::MarkAll => Msg::MarkAll,
+                MenuAction::ClearAll => Msg::OpenClearAll,
+                MenuAction::Refresh => Msg::Refresh,
+                MenuAction::About => Msg::OpenAbout,
+                _ => Msg::OpenSettings,
+            };
+            menu_item(action, message, tx)
+        })
+        .collect();
     }
     let items: Vec<(MenuAction, Msg)> = match conv {
         Some(id) => vec![
@@ -174,10 +182,17 @@ pub fn header_menu(conv: Option<u64>, merged: bool, tx: &Sender<Msg>) -> Vec<Men
 /// 侧栏底部的批量操作菜单。
 pub fn footer_menu(tx: &Sender<Msg>) -> Vec<MenuItem> {
     build_menu(
-        &[MenuAction::MarkAll, MenuAction::Refresh, MenuAction::Settings, MenuAction::About],
+        &[
+            MenuAction::MarkAll,
+            MenuAction::ClearAll,
+            MenuAction::Refresh,
+            MenuAction::Settings,
+            MenuAction::About,
+        ],
         tx,
         |action| match action {
             MenuAction::MarkAll => Msg::MarkAll,
+            MenuAction::ClearAll => Msg::OpenClearAll,
             MenuAction::Refresh => Msg::Refresh,
             MenuAction::About => Msg::OpenAbout,
             _ => Msg::OpenSettings,

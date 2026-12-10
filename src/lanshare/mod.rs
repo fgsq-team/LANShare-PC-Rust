@@ -800,6 +800,14 @@ impl Engine {
         }
     }
 
+    /// 软删整个历史库——「清空所有消息」要连无主旧行一起清掉。
+    pub fn clear_all_history(&self) {
+        let mut guard = self.history.lock().expect("历史库锁未被污染");
+        if let Some(db) = guard.as_mut() {
+            let _ = db.clear();
+        }
+    }
+
     // —— UDP 命令字转发 ————————————————————————————————————
 
     /// 收到文本消息（UDP 与新式 TCP 共用）：解密、入历史、报事件。
@@ -892,6 +900,32 @@ mod tests {
         assert!(!engine.cancelled("f2"));
         engine.release_cancel("f1");
         assert!(!engine.cancelled("f1"));
+    }
+
+    #[test]
+    fn clear_all_history_includes_orphan_rows() {
+        let engine = engine();
+        let path = std::env::temp_dir().join(format!("lanshare-clear-all-{}-{}.db", std::process::id(), now_ms()));
+        let db = HistoryDb::open(&path).unwrap();
+        for (id, device_id) in [("a", "uuid-a"), ("b", "uuid-b"), ("orphan", "")] {
+            db.insert(&Entry {
+                id: id.into(),
+                kind: TYPE_TEXT,
+                message: format!("消息-{id}"),
+                device_id: device_id.into(),
+                time_stamp: now_ms(),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        *engine.history.lock().unwrap() = Some(db);
+        assert_eq!(engine.history_all(10).len(), 3);
+
+        engine.clear_all_history();
+
+        assert!(engine.history_all(10).is_empty(), "按设备清空会漏掉无主旧行");
+        *engine.history.lock().unwrap() = None;
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

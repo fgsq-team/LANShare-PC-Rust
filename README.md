@@ -5,7 +5,7 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-green.svg)]()
 [![Protocol](https://img.shields.io/badge/LANShare%20protocol-V1~V5-informational.svg)](src/lanshare/proto.rs)
 
-LANShare 桌面端的 Rust 重写：把 Qt Widgets 换成 [windui](https://crates.io/crates/windui) 自绘 UI，网络与协议层逐字节对齐原版 C++（Qt）与 Java（Android）实现。**同一个局域网里的安卓版、Qt 桌面版、网页端可以直接和本程序互通**，无需连互联网。
+LANShare 桌面端的 Rust 重写：把 Qt Widgets 换成 [windui](https://crates.io/crates/windui) 开源自绘 UI，体积大幅缩减，网络与协议层逐字节对齐原版 C++（Qt）与 Java（Android）实现。**同一个局域网里的安卓版、Qt 桌面版、网页端可以直接和本程序互通**，无需连互联网。
 
 ## 界面预览
 
@@ -30,7 +30,7 @@ LANShare 桌面端的 Rust 重写：把 Qt Widgets 换成 [windui](https://crate
 
 - **文本消息** — `Enter` 换行、`Ctrl+Enter` 发送；可选「发到对方剪贴板」，对方系统剪贴板直接被写入
 - **聊天记录持久化** — SQLite（`rusqlite` bundled，不依赖系统库）；按设备分页 + 「全部设备」合并流独立分页，顶部探针触发上翻
-- **已读管理** — 单会话标已读、一键全部已读、删除单条气泡、清空当前会话（不动历史库）
+- **已读管理** — 单会话标已读、一键全部已读、删除单条气泡、清空当前会话或全部消息（同步清理历史库）
 - **内置图片预览器** — 缩放 / 适应窗口 / 原始大小 / 左右旋转 / 全屏 / 上下张切换 / 复制到剪贴板 / 另存为 / 系统程序打开；缩略图在解码线程池后台生成，不挡 UI
 - **表情面板** — 点一下把字符追加到草稿末尾，同时把焦点还给输入框
 - **三套配色 + 跟随系统** — 浅色 / 深色 / 祖母绿，色值抄自 Qt 版 `style_light.qss`、`style_dark.qss`、`style_emerald.qss`；侧栏一枚按钮循环切换，跟随系统时响应深浅色变化

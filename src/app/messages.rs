@@ -2,7 +2,7 @@
 
 use crate::model::{self, Message, Status};
 
-use crate::app::ChatApp;
+use crate::app::{ChatApp, ChatMode};
 
 impl ChatApp {
     pub(super) fn delete_message(&mut self, id: u64) {
@@ -80,6 +80,36 @@ impl ChatApp {
         self.purge_merged_of(&uuid);
         self.touch();
     }
+
+    /// 清空全部消息：取消进行中的传输，撤掉所有会话与合并流副本，并软删整个历史库。
+    pub(super) fn clear_all(&mut self) {
+        crate::utils::trace_log::trace("clear_all");
+        let mut ongoing: Vec<String> = self
+            .all_messages()
+            .filter(|message| message.status == Status::Ongoing)
+            .filter_map(|message| message.file().map(|file| file.id.clone()))
+            .collect();
+        ongoing.sort();
+        ongoing.dedup();
+        for file_id in ongoing {
+            self.engine.cancel(&file_id);
+        }
+        for conversation in &mut self.conversations {
+            conversation.messages.clear();
+            conversation.has_more_history = false;
+            conversation.history_cursor = 0;
+            conversation.unread = 0;
+        }
+        self.engine.clear_all_history();
+        self.merged.clear();
+        self.merged_cursor = 0;
+        self.merged_has_more = false;
+        self.merged_loaded = false;
+        if self.mode == ChatMode::Merged {
+            self.ensure_merged_loaded();
+        }
+        self.touch();
+    }
 }
 
 #[cfg(test)]
@@ -145,6 +175,49 @@ mod tests {
         assert_eq!(app.merged_cursor, 0);
         assert!(!app.merged_has_more);
         assert_eq!(app.find(a).unwrap().messages.len(), 0);
+    }
+
+    /// 全部清空要覆盖每个会话、未读与分页状态，合并流里的无主旧行也不能漏。
+    #[test]
+    fn clear_all_empties_every_feed_and_rearms_live_merged_messages() {
+        let mut app = app_for_test();
+        app.mode = ChatMode::Merged;
+        let a = app.ensure(&peer("uuid-a", "10.0.0.9"));
+        let b = app.ensure(&peer("uuid-b", "10.0.0.8"));
+        app.merged_loaded = true;
+        app.attach(a, Message::text(Side::Peer, "甲一", 1, false), true);
+        app.attach(b, Message::text(Side::Peer, "乙一", 2, false), true);
+        app.merged.push(crate::model::MergedItem {
+            message: Message::text(Side::Peer, "无主旧行", 3, false),
+            name: "散客".to_owned(),
+            mode: 0,
+            device_id: String::new(),
+        });
+        app.merged_cursor = 1;
+        app.merged_has_more = true;
+        for id in [a, b] {
+            let conversation = app.find_mut(id).unwrap();
+            conversation.unread = 2;
+            conversation.has_more_history = true;
+            conversation.history_cursor = 1;
+        }
+
+        app.clear_all();
+
+        assert_eq!(app.conversations.len(), 2, "设备会话本身要保留");
+        for conversation in &app.conversations {
+            assert!(conversation.messages.is_empty());
+            assert_eq!(conversation.unread, 0);
+            assert!(!conversation.has_more_history);
+            assert_eq!(conversation.history_cursor, 0);
+        }
+        assert!(app.merged.is_empty());
+        assert_eq!(app.merged_cursor, 0);
+        assert!(!app.merged_has_more);
+        assert!(app.merged_loaded, "合并模式清空后要重新装载空首屏，继续接收实时消息");
+
+        app.attach(a, Message::text(Side::Mine, "清空后的新消息", 4, false), false);
+        assert_eq!(app.merged.len(), 1, "实时消息仍应进入合并流");
     }
 
     /// 合并（全部设备）流里每一条收到的气泡都得标上自己那台会话的号：点头像与昵称就是靠它

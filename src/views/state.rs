@@ -51,6 +51,8 @@ pub enum MenuAction {
     MarkAll,
     /// 清空该会话的气泡。
     ClearChat,
+    /// 清空全部会话与合并流的消息。
+    ClearAll,
     /// 打开会话（未读为 0 时的第一项）。
     OpenConversation,
     /// 重新枚举本机网卡。
@@ -74,6 +76,7 @@ impl MenuAction {
             Self::MarkRead => "标为已读",
             Self::MarkAll => "全部标为已读",
             Self::ClearChat => "清空消息",
+            Self::ClearAll => "清空所有消息",
             Self::OpenConversation => "打开会话",
             Self::Refresh => "重新枚举本机网卡",
             Self::Settings => "设置",
@@ -93,6 +96,7 @@ impl MenuAction {
             Self::MarkRead => "done",
             Self::MarkAll => "done_all",
             Self::ClearChat => "delete",
+            Self::ClearAll => "delete",
             Self::OpenConversation => "chat_bubble",
             Self::Refresh => "refresh",
             Self::Settings => "settings",
@@ -530,6 +534,8 @@ pub struct Ui {
     pub pick_files: Signal<String>,
     pub pick_rows: Signal<Vec<PickRow>>,
     pub settings_open: Signal<bool>,
+    /// 「清空所有消息」确认框的开关。
+    pub clear_all_open: Signal<bool>,
     /// 「关于」对话框的开关。与设置同样只活在界面层：内容全是静态的，状态机没得记。
     pub about_open: Signal<bool>,
     // —— 更新提示 ——
@@ -620,6 +626,7 @@ impl Ui {
             pick_files: signal(String::new()),
             pick_rows: signal(Vec::new()),
             settings_open: signal(false),
+            clear_all_open: signal(false),
             about_open: signal(false),
             update_open: signal(false),
             update_title: signal(String::new()),

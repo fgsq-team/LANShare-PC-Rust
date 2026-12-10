@@ -99,6 +99,13 @@ impl Pump {
                 crate::utils::trace_log::trace(&format!("dispatch ClearChat id={id}"));
                 self.state.borrow_mut().clear_chat(id)
             }
+            Msg::OpenClearAll => ui.clear_all_open.set(true),
+            Msg::CloseClearAll => ui.clear_all_open.set(false),
+            Msg::ConfirmClearAll => {
+                ui.clear_all_open.set(false);
+                self.state.borrow_mut().clear_all();
+                ctx.toast_ok("已清空所有消息");
+            }
             Msg::Resolve { key, accept } => self.state.borrow_mut().resolve(key, accept),
             Msg::ResolveWebGrant { token, accept } => self.state.borrow_mut().resolve_grant(&token, accept),
             Msg::OpenQr => {

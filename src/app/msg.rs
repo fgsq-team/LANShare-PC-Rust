@@ -55,8 +55,14 @@ pub enum Msg {
     MarkRead(u64),
     /// 全部会话标为已读。
     MarkAll,
-    /// 清空某个会话的气泡（不动历史库）。
+    /// 清空某个会话的气泡并删除对应历史记录。
     ClearChat(u64),
+    /// 打开「清空所有消息」确认框。
+    OpenClearAll,
+    /// 关闭「清空所有消息」确认框，不执行删除。
+    CloseClearAll,
+    /// 确认清空全部会话、合并流与历史记录。
+    ConfirmClearAll,
     /// 接受 / 拒绝对方的文件发送。
     Resolve { key: u64, accept: bool },
     /// 接受 / 拒绝网页客户端的访问请求。带令牌而不是带下标：队列会边弹边缩，

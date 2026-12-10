@@ -1,4 +1,4 @@
-//! 对话框：接收确认、网页授权、二维码、自由复制、选设备发送、设置、关于与更新提示。
+//! 对话框：接收确认、网页授权、二维码、自由复制、选设备发送、设置、清空所有消息、关于与更新提示。
 //!
 //! 这些都挂在根元素的 `stack` 上：[`Element::dialog`] 的遮罩是撑满整窗的，
 //! 放进线性容器会跟着挤一排的位置。面板必须自带底色，否则空白处会穿透遮罩。
@@ -391,6 +391,55 @@ pub fn settings(ui: &Ui, tx: &Sender<Msg>) -> Element {
         settings_body(ui, tx),
         settings_footer(tx),
     )
+}
+
+/// 清空所有消息的确认框：关闭与 ESC 只收起面板，只有明确点「确认清空」才执行。
+pub fn clear_all(ui: &Ui, tx: &Sender<Msg>) -> Element {
+    let close_tx = tx.clone();
+    Element::dialog_panel(
+        ui.clear_all_open,
+        "清空所有消息",
+        420,
+        move |_| {
+            let _ = close_tx.send(Msg::CloseClearAll);
+        },
+        Element::col()
+            .width_match()
+            .spacing(12)
+            .child(
+                Element::label("将清空全部设备的聊天记录和本地历史消息，清空后无法恢复。正在进行的文件传输也会取消；已经接收或发送的文件不会被删除。")
+                    .font_size(theme::FONT_META)
+                    .fg_role(Role::TextSubtle)
+                    .line_height(1.6)
+                    .width_match(),
+            ),
+        clear_all_footer(tx),
+    )
+}
+
+fn clear_all_footer(tx: &Sender<Msg>) -> Element {
+    let cancel = tx.clone();
+    let confirm = tx.clone();
+    Element::row()
+        .width_match()
+        .spacing(8)
+        .child(Element::flex_spacer())
+        .child(
+            Element::button("取消")
+                .height(38)
+                .intent(Intent::Neutral)
+                .on_click(move |_| {
+                    let _ = cancel.send(Msg::CloseClearAll);
+                }),
+        )
+        .child(
+            Element::button("确认清空")
+                .height(38)
+                .intent(Intent::Danger)
+                .on_click(move |_| {
+                    let _ = confirm.send(Msg::ConfirmClearAll);
+                }),
+        )
 }
 
 /// 对话框正文：按组分节，整段可滚动。
