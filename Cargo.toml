@@ -52,7 +52,28 @@ windows = { version = "0.62", features = [
     "Win32_System_DataExchange",
     "Win32_System_Memory",
     "Win32_System_Ole",
+    # 投屏采集走 DXGI 桌面复制：D3D11 拿纹理 + DXGI 要帧。
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    # 相机：nokhwa 选的格式在虚拟摄像头（DroidCam）上匹配不到，需要直接问 Media
+    # Foundation 这台设备到底给什么 native media type。
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
 ] }
+
+# 网页投屏 / 远程相机：采集与编码目前只有 Windows 后端，用 cfg 隔离，
+# Linux / macOS 不加这些依赖，保持原来的单二进制发布形态不变。
+# openh264 从源码用 cc 构建，不需要系统装 FFmpeg；xcap 抓屏、nokhwa 取摄像头。
+openh264 = "0.9"
+xcap = { version = "0.9", features = ["wgc"] }
+# 抓屏缩放：image crate 的 resize 是纯标量，2560x1440 -> 1280x720 要 65ms，
+# 换成 SIMD 的 box（面积平均）后不到 10ms，网页端帧率直接翻倍。
+fast_image_resize = { version = "5", features = ["rayon"] }
+# 只开 Windows 的 Media Foundation 后端：input-native 会把 macOS / Linux 绑定也一起拉进来，
+# 在本项目的 Windows 目标上白白多编一堆 objc2 / v4l 代码。
+nokhwa = { version = "0.10", features = ["input-msmf"] }
 
 # 资源管理器右键菜单（utils::shell_menu）写 HKCU 注册表用；版本与 Cargo.lock 里
 # embed-resource 传递依赖的那份保持一致，不引入新的编译期开销。
@@ -75,3 +96,9 @@ opt-level = 3
 
 [profile.dev.package.miniz_oxide]
 opt-level = 3
+
+# 诊断用（仅在 Windows 上、仅测试时）：直接问 Media Foundation 这台摄像头到底支持哪些
+# native media type。nokhwa 只认 NV12/RGB24/YUY2/MJPEG，虚拟摄像头（DroidCam 之类）常给
+# I420，映射不到就只报一句「Failed to fulfill requested format」，看不到真相。
+[target.'cfg(windows)'.dev-dependencies]
+nokhwa-bindings-windows = "0.4"

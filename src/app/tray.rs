@@ -9,6 +9,10 @@ use windui::prelude::*;
 use crate::assets;
 use crate::lanshare::{Engine, NetEvent};
 
+/// 托盘悬停提示的默认文案。投屏/相机被访问时会被 [`crate::web::cast::access::Active`]
+/// 换成「正在共享屏幕（192.168.x.x）」之类，结束后回落到这句。
+pub(super) const TOOLTIP: &str = "LANShare · 局域网文件传输";
+
 /// 后台运行期间累加的「待通知」计数。
 ///
 /// 为什么不直接在 `dispatch` 里发气泡：本应用不是 resident 模式，窗口一 `SW_HIDE` 就
@@ -97,7 +101,7 @@ pub(super) fn accumulate_notice(events: &[NetEvent], pending: &Arc<Mutex<Pending
 /// 网络线程与套接字就收不干净。
 pub(super) fn build_tray(engine: Arc<Engine>, in_tray: Rc<Cell<bool>>) -> Tray {
     let mut tray = Tray::new()
-        .tooltip("LANShare · 局域网文件传输")
+        .tooltip(TOOLTIP)
         .on_double_click(|ctx| ctx.show_window());
     // 解不出图标就不设，退回系统默认应用图标，而不是崩在启动路径上。
     if let Some((w, h, rgba)) = assets::tray_icon() {

@@ -14,8 +14,9 @@ use crate::utils::pick;
 use crate::views;
 use crate::views::state::{Shape, Ui};
 
-use crate::app::tray::PendingNotice;
+use crate::app::tray::{PendingNotice, TOOLTIP};
 use crate::app::{ChatApp, Msg};
+use crate::web::cast::access;
 
 impl Pump {
     pub(super) fn sender(&self) -> Sender<Msg> {
@@ -166,6 +167,30 @@ impl Pump {
         self.tray.notify(title, body);
     }
 
+    /// 排空「有人开始/停止看你的屏幕」事件：翻成系统横幅，并同步托盘悬停提示。
+    ///
+    /// 与聊天那类通知不同，这一条**不看窗口显不显示**：用户就算正开着窗口，也该立刻
+    /// 知道有台设备连上来在看屏幕/摄像头——安卓那边对应的是常驻通知栏，PC 上落成一条横幅。
+    pub(super) fn flush_access(&self) {
+        for event in access::take() {
+            crate::utils::trace_log::trace(&format!(
+                "cast 访问横幅: {} | {}",
+                event.title(),
+                event.body()
+            ));
+            self.tray.notify(event.title(), event.body());
+        }
+        let active = access::active();
+        if self.access_version.get() == active.version {
+            return;
+        }
+        self.access_version.set(active.version);
+        self.tray.set_tooltip(active.tooltip().unwrap_or_else(|| TOOLTIP.to_owned()));
+        // 窗口内的常驻横幅也在这儿刷新：托盘提示只在你把鼠标移到角落时看得见，
+        // 安卓那条常驻通知对应的其实是窗口里这条。`set_access` 自己会先比一遍值。
+        self.ui.set_access(&active);
+    }
+
     /// 心跳：只处理「信号里变了但状态机还不知道」的那部分。
     pub(super) fn tick(&self) {
         let today = model::day_key(model::now_ms());
@@ -290,4 +315,6 @@ pub(super) struct Pump {
     pub(super) in_tray: Rc<Cell<bool>>,
     /// 与网络泵线程共享的待通知计数（泵线程累加、心跳排空发气泡）。
     pub(super) notice: Arc<Mutex<PendingNotice>>,
+    /// 上一次同步给托盘的访问状态版本号：只是为了让悬停提示别每拍都重设一遍。
+    pub(super) access_version: Cell<u32>,
 }

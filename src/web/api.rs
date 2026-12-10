@@ -17,7 +17,7 @@ use crate::lanshare::device::Device;
 use crate::lanshare::walk::size_str;
 use crate::lanshare::{Engine, NetEvent};
 
-use super::{embed, http, media, multipart, sessions, tokens, ws, zip};
+use super::{cast, embed, http, media, multipart, sessions, tokens, ws, zip};
 
 /// 处理器统一签名，写起来短一点。
 type Call = std::io::Result<()>;
@@ -40,18 +40,24 @@ pub fn root_path() -> String {
 /// 原版 `LHttpServer::webMenus`。`apps`（软件）与 `draw`（远程绘图）在原版就是注释掉的，
 /// 背后的 `/apps`、`/apkfile`、`/appicon`、`DRAW_EVENT` 一个都没实现，这里同样不提供。
 pub fn web_menus() -> Value {
-    json!([
-        { "key": "media", "text": "图片", "icon": "nav-item-media-img" },
-        { "key": "files", "text": "文件列表", "icon": "nav-item-media-folder" },
-        { "key": "chat", "text": "消息记录", "icon": "nav-item-media-record" },
-    ])
+    let mut menus = vec![
+        json!({ "key": "media", "text": "图片", "icon": "nav-item-media-img" }),
+        json!({ "key": "files", "text": "文件列表", "icon": "nav-item-media-folder" }),
+        json!({ "key": "chat", "text": "消息记录", "icon": "nav-item-media-record" }),
+    ];
+    // 采集/编码后端按平台决定，后端没实现时不下发入口，网页本身不用改。
+    if cast::manager::capture_supported() {
+        menus.push(json!({ "key": "screen", "text": "网页投屏", "icon": "nav-item-media-record" }));
+        menus.push(json!({ "key": "camera", "text": "远程相机", "icon": "nav-item-media-record" }));
+    }
+    json!(menus)
 }
 
 /// 原版 `paths`：只有命中这些模式才要求带有效 token。
 ///
 /// 注意 `/compressFiles` 与 `/downloadZipFile` 不在表里——原版就没给它们上守卫，
 /// 保持原样（前者只能打包网页上已经能读到的路径，后者只发 `.cache` 里的临时包）。
-pub const GUARDED: [&str; 10] = [
+pub const GUARDED: [&str; 12] = [
     "/apps",
     "/media",
     "/files",
@@ -59,10 +65,16 @@ pub const GUARDED: [&str; 10] = [
     "/apkfile/*",
     "/file/*",
     "/wss",
+    "/screen",
+    "/camera",
     "/imageload/*",
     "/chatUploadFile",
     "/uploadFile",
 ];
+
+/// 投屏与相机会泄露屏幕内容和镜头画面。Android 端对这两条路径有 `sensitive` 豁免：
+/// 即使开了「网页免鉴权」，也必须持有已授权的 Token（见 cast-protocol.md 2.2）。
+const SENSITIVE: [&str; 2] = ["/screen", "/camera"];
 
 /// 原版 `getThumnail(path, 200, 200)` 的边长。
 const THUMBNAIL: u32 = 200;
@@ -78,6 +90,8 @@ pub fn routes() -> Vec<http::Route> {
         http::route("/files", None, files),
         http::route("/media", Some("POST"), media_list),
         http::route("/wss", None, socket),
+        http::route("/screen", None, cast::screen_socket),
+        http::route("/camera", None, cast::camera_socket),
         http::route("/drawable", None, drawable),
         http::route("/file/*", None, file_download),
         http::route("/images/*", None, asset),
@@ -97,9 +111,13 @@ pub fn routes() -> Vec<http::Route> {
 
 /// 原版的 `setRequestFilter`：免授权模式全放行，否则守卫路径要拿 token 查库。
 ///
+/// 例外是 `/screen` 与 `/camera`——它们**不受免授权开关影响**，否则任何能打开网页的人
+/// 都能直接看主机屏幕和摄像头（Android 端称这两条为 `sensitive` 路径）。
+///
 /// POST 从 `token` 请求头取，其余从查询串取——浏览器的下载与 WebSocket 握手都只能走查询串。
 pub fn guard(engine: &Arc<Engine>, request: &http::Request, response: &mut http::Response) -> std::io::Result<bool> {
-    if engine.config().open_web_service {
+    let sensitive = SENSITIVE.iter().any(|pattern| http::path_matches(pattern, &request.url));
+    if engine.config().open_web_service && !sensitive {
         return Ok(true);
     }
     if !GUARDED.iter().any(|pattern| http::path_matches(pattern, &request.url)) {
@@ -778,6 +796,19 @@ mod tests {
         let text = exchange(engine, &request_line("POST", "/media", "", r#"{"folderIndex":-1}"#));
         assert!(text.starts_with("HTTP/1.1 200"), "{text}");
         assert!(text.ends_with("[]"), "还没扫过图库应当是空数组: {text}");
+    }
+
+    /// 关键不变量：投屏/相机会泄露屏幕与镜头，开了免鉴权也必须先有已授权 Token。
+    #[test]
+    fn open_mode_still_guards_screen_and_camera() {
+        let mut config = config();
+        config.open_web_service = true;
+        let engine = Arc::new(Engine::for_test(config));
+        for path in ["/screen", "/camera"] {
+            let request = format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n");
+            let text = exchange(Arc::clone(&engine), &request);
+            assert!(text.starts_with("HTTP/1.1 302"), "{path} 免鉴权下也必须被拦：{text}");
+        }
     }
 
     /// `/media` 缺 `folderIndex` 时按 0 处理，不是 -1——原版是 `toInt()` 的默认值。

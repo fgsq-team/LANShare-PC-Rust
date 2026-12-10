@@ -7,6 +7,7 @@
 //! 只有升级成 WebSocket 的连接会在处理器里持续循环。
 
 pub mod api;
+pub mod cast;
 pub mod media;
 pub mod qr;
 pub mod sessions;
@@ -95,7 +96,7 @@ mod tests {
     #[test]
     fn the_route_table_covers_every_original_endpoint() {
         let table = routes();
-        for pattern in ["/", "/hello", "/favicon.ico", "/initConfig", "/checkPass", "/files", "/file/*", "/media", "/imageload/*", "/drawable", "/images/*", "/css/*", "/js/*", "/wss", "/compressMedias", "/compressFiles", "/downloadZipFile", "/uploadFile", "/chatUploadFile"] {
+        for pattern in ["/", "/hello", "/favicon.ico", "/initConfig", "/checkPass", "/files", "/file/*", "/media", "/imageload/*", "/drawable", "/images/*", "/css/*", "/js/*", "/wss", "/screen", "/camera", "/compressMedias", "/compressFiles", "/downloadZipFile", "/uploadFile", "/chatUploadFile"] {
             assert!(table.iter().any(|entry| entry.pattern == pattern), "缺端点 {pattern}");
         }
         assert!(http::find(table, "GET", "/").unwrap().is_ok());

@@ -33,6 +33,10 @@ pub static FILES: &[Entry] = &[
     Entry { path: "/js/jquery.min.js", bytes: include_bytes!("../../../assets/web/js/jquery.min.js") },
     Entry { path: "/js/lanshare.js", bytes: include_bytes!("../../../assets/web/js/lanshare.js") },
     Entry { path: "/js/lanshareChat.js", bytes: include_bytes!("../../../assets/web/js/lanshareChat.js") },
+    // 网页投屏 / 远程相机：与 Android 端共用同一套前端，逐字复制，不改动。
+    Entry { path: "/js/lanshareStream.js", bytes: include_bytes!("../../../assets/web/js/lanshareStream.js") },
+    Entry { path: "/js/lanshareScreen.js", bytes: include_bytes!("../../../assets/web/js/lanshareScreen.js") },
+    Entry { path: "/js/lanshareCamera.js", bytes: include_bytes!("../../../assets/web/js/lanshareCamera.js") },
     Entry { path: "/js/lightyear.min.js", bytes: include_bytes!("../../../assets/web/js/lightyear.min.js") },
     Entry { path: "/js/main.min.js", bytes: include_bytes!("../../../assets/web/js/main.min.js") },
     Entry { path: "/js/perfect-scrollbar.min.js", bytes: include_bytes!("../../../assets/web/js/perfect-scrollbar.min.js") },
@@ -79,19 +83,23 @@ mod tests {
     #[test]
     fn the_index_page_resolves_against_the_table() {
         let html = String::from_utf8_lossy(INDEX_HTML);
-        for needle in ["css/bootstrap.min.css", "js/jquery.min.js", "images/lanshare.png"] {
+        for needle in [
+            "css/bootstrap.min.css", "js/jquery.min.js", "images/lanshare.png",
+            "js/WSCmd.js", "js/lanshareStream.js", "js/lanshareScreen.js", "js/lanshareCamera.js",
+        ] {
             assert!(html.contains(needle), "主页应当引用 {needle}");
             let key = format!("/{needle}");
             assert!(lookup(&key).is_some(), "表里应当有 {key}");
         }
     }
 
-    /// 四个菜单图标对应的类名来自 `lanshare.css`，样式文件缺席的话侧栏会是空白块。
+    /// 新前端把侧栏图标换成内联 SVG（`.nav-icon`），并新增投屏/相机播放器样式。
+    /// 这份 CSS 缺席的话侧栏和流面板都会是没排版的裸块。
     #[test]
-    fn the_sidebar_icons_live_in_the_embedded_stylesheet() {
+    fn the_stream_and_sidebar_styles_live_in_the_embedded_stylesheet() {
         let css = String::from_utf8_lossy(lookup("/css/lanshare.css").expect("lanshare.css 必须在表里"));
-        for class in ["nav-item-media-img", "nav-item-media-folder", "nav-item-media-record"] {
-            assert!(css.contains(class), "样式里缺 {class}");
+        for selector in [".nav-item", ".stream-card", ".stream-stage", ".stream-video"] {
+            assert!(css.contains(selector), "样式里缺 {selector}");
         }
     }
 }
