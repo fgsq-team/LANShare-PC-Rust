@@ -1,6 +1,6 @@
 [package]
 name = "LANShare-RS"
-version = "2.0.0-Rust-dev"
+version = "2.1.0"
 edition = "2024"
 
 # 数值版本号：发版时和上面的 `version` 一起改。它放不进 `version` 字段——Cargo 用 semver 解析，
@@ -18,7 +18,7 @@ edition = "2024"
 # 找不到或格式不对时 build.rs 直接让构建失败，不静默退回默认值——那种现象只是界面上
 # 「永远没更新」，不看二进制里的数根本查不出来。
 [package.metadata.lanshare]
-version-code = 2601115
+version-code = 2612001
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
