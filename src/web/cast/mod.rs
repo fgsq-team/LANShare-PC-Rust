@@ -11,6 +11,7 @@ pub mod dxgi;
 pub mod mf;
 pub mod fmp4;
 pub mod manager;
+pub mod scale;
 pub mod source;
 
 use std::sync::Arc;

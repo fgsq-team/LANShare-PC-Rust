@@ -40,11 +40,9 @@ mod win {
     use openh264::formats::{BgraSliceU8, RgbSliceU8, RgbaSliceU8, YUVBuffer};
     use openh264::OpenH264API;
 
-    use fast_image_resize::images::Image;
-    use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
-
     use super::*;
     use crate::web::cast::fmp4::{collect_config, to_avcc_sample, H264Mp4Muxer};
+    use crate::web::cast::scale::BoxScaler;
 
     /// 编码器超时不出帧时重发上一帧的间隔（文档 6.1）。
     const REPEAT_AFTER: Duration = Duration::from_millis(200);
@@ -391,37 +389,6 @@ mod win {
 
     // —————————————————————— 屏幕 ——————————————————————
 
-    /// 屏幕采集共用的缩放器：只建一次，避免每帧分配。
-    struct Scaler {
-        width: u32,
-        height: u32,
-        resizer: Resizer,
-        scaled: Image<'static>,
-        options: ResizeOptions,
-    }
-
-    impl Scaler {
-        fn new(width: u32, height: u32) -> Self {
-            Self {
-                width,
-                height,
-                resizer: Resizer::new(),
-                scaled: Image::new(width, height, PixelType::U8x4),
-                // Box（面积平均）最适合「高分屏降采样」，SIMD 版比 image 的标量 Triangle 快一个量级。
-                options: ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Box)),
-            }
-        }
-
-        /// 缩到编码尺寸，结果留在 `self.scaled`；尺寸本来就一致时由调用方零拷贝直通。
-        fn resize(&mut self, frame_w: u32, frame_h: u32, raw: Vec<u8>) -> Result<(), String> {
-            let source = Image::from_vec_u8(frame_w, frame_h, raw, PixelType::U8x4)
-                .map_err(|error| format!("缩放源缓冲无效：{error}"))?;
-            self.resizer
-                .resize(&source, &mut self.scaled, &self.options)
-                .map_err(|error| format!("缩放失败：{error}"))
-        }
-    }
-
     /// 采集侧给的原始像素通道顺序。xcap 给 RGBA，DXGI 桌面复制给 BGRA，
     /// 两者都只差一个通道顺序，openh264 两个入口都有，不用在 CPU 上倒腾一遍。
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -433,7 +400,7 @@ mod win {
     /// 一帧的完整处理：按需缩放 → 编码 → 出片，并顺带跑重发与诊断。
     fn emit(
         pump: &mut Pump<'_>,
-        scaler: &mut Scaler,
+        scaler: &mut BoxScaler,
         frame_w: u32,
         frame_h: u32,
         raw: Vec<u8>,
@@ -441,13 +408,13 @@ mod win {
         pixels: Pixels,
     ) -> Result<(), String> {
         let t = Instant::now();
-        if frame_w == scaler.width && frame_h == scaler.height {
+        if frame_w == scaler.width() && frame_h == scaler.height() {
             push(pump, pixels, &raw, pts_us)?;
         } else {
-            scaler.resize(frame_w, frame_h, raw)?;
+            scaler.resize(frame_w, frame_h, &raw)?;
             pump.stage_resize += t.elapsed().as_micros() as u64;
             let t2 = Instant::now();
-            push(pump, pixels, scaler.scaled.buffer(), pts_us)?;
+            push(pump, pixels, scaler.buffer(), pts_us)?;
             pump.stage_encode += t2.elapsed().as_micros() as u64;
         }
         pump.maybe_repeat(pts_us);
@@ -631,7 +598,7 @@ mod win {
         let (width, height) = target_size(source_w, source_h);
         let fps = SCREEN_FPS;
         let mut pump = Pump::new(Kind::Screen, width, height, 0, fps, channel, generation)?;
-        let mut scaler = Scaler::new(width, height);
+        let mut scaler = BoxScaler::new(width, height);
         crate::utils::trace_log::trace(&format!(
             "cast screen 尺寸: 显示器 {source_w}x{source_h} -> 编码 {width}x{height} @{fps}fps"
         ));
@@ -864,14 +831,19 @@ mod win {
             .profile(Profile::Baseline)
             .usage_type(UsageType::ScreenContentRealTime);
         let mut encoder = Encoder::with_api_config(OpenH264API::from_source(), config).unwrap();
-        let mut scaler = Scaler::new(w, h);
+        let mut scaler = BoxScaler::new(w, h);
         let (mut enc_us, mut conv_us, mut mux_us, mut n) = (0u128, 0u128, 0u128, 0u32);
         let mut muxer = crate::web::cast::fmp4::H264Mp4Muxer::new(w as u16, h as u16, 30);
         let mut pts = 0i64;
         for _ in 0..40 {
             let Ok(frame) = monitor.capture_image() else { continue };
             let (fw, fh) = (frame.width(), frame.height());
-            let raw = if fw == w && fh == h { frame.into_raw() } else { scaler.resize(fw, fh, frame.into_raw()).unwrap(); scaler.scaled.buffer().to_vec() };
+            let raw = if fw == w && fh == h {
+                frame.into_raw()
+            } else {
+                scaler.resize(fw, fh, &frame.into_raw()).unwrap();
+                scaler.buffer().to_vec()
+            };
             let t = Instant::now();
             let source = RgbaSliceU8::new(&raw, (w as usize, h as usize));
             let yuv = YUVBuffer::from_rgba8_source(source);
@@ -899,6 +871,38 @@ mod win {
         }
         eprintln!("真实帧 {n} 张：RGB→YUV {:.1}ms  编码 {:.1}ms  封装 {:.1}ms",
             conv_us as f64 / n as f64 / 1000.0, enc_us as f64 / n as f64 / 1000.0, mux_us as f64 / n as f64 / 1000.0);
+    }
+
+    /// 基准：手写 BoxScaler 的缩放耗时。默认忽略，手动跑：
+    /// `cargo test --release --lib -- --ignored bench_scaler --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_scaler() {
+        for (sw, sh, dw, dh) in [
+            (2560u32, 1440u32, 1920u32, 1080u32),
+            (1920, 1080, 1280, 720),
+            (1280, 720, 1920, 1080),
+        ] {
+            let mut scaler = BoxScaler::new(dw, dh);
+            let mut raw = vec![0u8; (sw * sh * 4) as usize];
+            for (i, px) in raw.chunks_exact_mut(4).enumerate() {
+                let x = (i as u32) % sw;
+                let y = (i as u32) / sw;
+                px.copy_from_slice(&[(x % 251) as u8, (y % 241) as u8, ((x ^ y) % 255) as u8, 255]);
+            }
+            // 预热一次，把权重表和中间缓冲建好（真实运行时只发生一次）
+            scaler.resize(sw, sh, &raw).unwrap();
+            let frames = 60;
+            let t = Instant::now();
+            for _ in 0..frames {
+                scaler.resize(sw, sh, &raw).unwrap();
+                std::hint::black_box(scaler.buffer()[0]);
+            }
+            eprintln!(
+                "{sw}x{sh} -> {dw}x{dh}: {:.2} ms/帧",
+                t.elapsed().as_secs_f64() / frames as f64 * 1000.0
+            );
+        }
     }
 
     /// 基准：720p 单帧编码耗时。默认忽略，手动跑：

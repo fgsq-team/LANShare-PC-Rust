@@ -68,9 +68,10 @@ windows = { version = "0.62", features = [
 # openh264 从源码用 cc 构建，不需要系统装 FFmpeg；xcap 抓屏、nokhwa 取摄像头。
 openh264 = "0.9"
 xcap = { version = "0.9", features = ["wgc"] }
-# 抓屏缩放：image crate 的 resize 是纯标量，2560x1440 -> 1280x720 要 65ms，
-# 换成 SIMD 的 box（面积平均）后不到 10ms，网页端帧率直接翻倍。
-fast_image_resize = { version = "5", features = ["rayon"] }
+# 缩放不用第三方库：`fast_image_resize` 按「像素类型 × 方向 × 指令集」各生成
+# 一份 SIMD kernel，泛型内联后全部实例化进我们的编译单元，光它加 rayon 就
+# 6.04 MB（v2.1.0 体积增量的 86%）。投屏只需要「4 通道、任意比例、面积平均」
+# 一件事，`cast::scale::BoxScaler` 手写两趟可分离 box，代码 ~200 行、体积 ~0。
 # 只开 Windows 的 Media Foundation 后端：input-native 会把 macOS / Linux 绑定也一起拉进来，
 # 在本项目的 Windows 目标上白白多编一堆 objc2 / v4l 代码。
 nokhwa = { version = "0.10", features = ["input-msmf"] }
