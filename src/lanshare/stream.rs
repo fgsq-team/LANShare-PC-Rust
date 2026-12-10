@@ -34,6 +34,13 @@ impl Conn {
         guard.set_read_timeout(timeout)
     }
 
+    /// 给写方向也设个超时。投屏推流时一个不读的客户端会把 `write_all` 卡死，
+    /// 而连接收尾要拿同一把写锁去 `shutdown`，没有超时就会互相等到天荒地老。
+    pub fn set_write_timeout(&self, timeout: Option<std::time::Duration>) -> std::io::Result<()> {
+        let guard = self.write.lock().map_err(locked)?;
+        guard.set_write_timeout(timeout)
+    }
+
     pub fn shutdown(&self) {
         if let Ok(guard) = self.write.lock() {
             let _ = guard.shutdown(std::net::Shutdown::Both);

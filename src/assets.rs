@@ -111,6 +111,9 @@ fn md_template(name: &str) -> &'static str {
         "warning" => include_str!("../assets/md/warning.svg"),
         "close" => include_str!("../assets/md/close.svg"),
         "chat_bubble" => include_str!("../assets/md/chat_bubble.svg"),
+        // 应用内「有人正在看你的屏幕 / 摄像头」横幅。
+        "screen_share" => include_str!("../assets/md/screen_share.svg"),
+        "videocam" => include_str!("../assets/md/videocam.svg"),
         "groups" => include_str!("../assets/md/groups.svg"),
         "done" => include_str!("../assets/md/done.svg"),
         "done_all" => include_str!("../assets/md/done_all.svg"),
@@ -433,11 +436,12 @@ mod tests {
     /// 圆斑，肉眼当成「图标坏了」）；文件要真能当 svg 解析，着色后占位符也要替换干净。
     #[test]
     fn every_referenced_material_icon_resolves_to_a_real_path() {
-        const NAMES: [&str; 25] = [
+        const NAMES: [&str; 27] = [
             "search", "content_copy", "refresh", "dark_mode", "settings", "info", "qr_code",
             "more_vert", "mood", "warning", "close", "chat_bubble", "groups", "done", "done_all",
             "delete", "folder", "battery_charging_full", "arrow_back", "arrow_forward",
             "rotate_left", "rotate_right", "save", "open_in_new", "fullscreen",
+            "screen_share", "videocam",
         ];
         let fallback = md_template("__not_an_icon__");
         for name in NAMES {

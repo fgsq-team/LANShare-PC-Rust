@@ -108,6 +108,8 @@ pub enum Msg {
     Refresh,
     /// 把一段文本写进系统剪贴板（本机地址 / 网页地址的「复制」按钮）。
     Copy(String),
+    /// 主机端一键停止投屏 / 相机（应用内「正在共享」横幅右侧那颗按钮）。
+    StopCast,
     /// 顶部提示条。
     Notice(String),
     DismissNotice,

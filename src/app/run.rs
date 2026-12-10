@@ -66,12 +66,21 @@ pub fn run() {
     // 所以探测不通过就两样都不注册，退回正常退出。Windows / macOS 这个探测恒为 true（非 Linux
     // 分支不碰任何系统调用）。
     let want_hide = state.borrow().settings().hide_on_close;
-    let hide_to_tray = want_hide && windui::platform::tray_supported();
+    let tray_ready = windui::platform::tray_supported();
+    let hide_to_tray = want_hide && tray_ready;
     if want_hide && !hide_to_tray {
         crate::utils::trace_log::trace("run: 系统托盘不可用，关窗退回正常退出");
     }
-    if hide_to_tray {
-        app = app.tray(build_tray(Arc::clone(&engine), Rc::clone(&in_tray))).hide_on_close();
+    // 网页投屏/相机一开，主机端就得能弹「有人在看你的屏幕」。Windows 的系统横幅是挂在
+    // 托盘图标上的（`Shell_NotifyIcon` 的 NIF_INFO），没装托盘就只能静默丢弃——所以只要
+    // 网页服务开着就装托盘，哪怕用户没勾「关闭时收进托盘」（那时不注册 `hide_on_close`，
+    // 关窗行为保持原样）。
+    let web_tray = !hide_to_tray && tray_ready && engine.config().web_service;
+    if hide_to_tray || web_tray {
+        app = app.tray(build_tray(Arc::clone(&engine), Rc::clone(&in_tray)));
+        if hide_to_tray {
+            app = app.hide_on_close();
+        }
     }
     let tray_handle = app.tray_handle();
 
@@ -84,6 +93,8 @@ pub fn run() {
         tray: tray_handle,
         in_tray: Rc::clone(&in_tray),
         notice: Arc::clone(&notice),
+        // 从 MAX 起：第一拍就会把默认提示写一遍，保证托盘上的字和状态一致。
+        access_version: Cell::new(u32::MAX),
     };
 
     let tx = app.channel({
@@ -179,6 +190,8 @@ pub fn run() {
             // 再拿 minimized 兜底——最小化已不再转隐藏，但窗口同样看不见，后台来的内容照样该弹。
             let hidden = pump.in_tray.get() || ctx.window_state().minimized;
             pump.flush_notice(hidden);
+            // 投屏/相机访问的横幅不看窗口显不显示：开着窗口也该知道有人在看屏幕。
+            pump.flush_access();
         }
     };
     let on_theme = {

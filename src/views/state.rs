@@ -21,6 +21,7 @@ use crate::lanshare::nets::local_mode;
 use crate::lanshare::ReceiveOffer;
 use crate::model::{self, Conversation, Side, Status};
 use crate::theme;
+use crate::web::cast::access::Active;
 
 /// 没选中设备时标题栏下的说明。
 pub const HEAD_UNSELECTED: &str =
@@ -485,6 +486,14 @@ pub struct Ui {
     pub save_path: Signal<String>,
     pub notice: Signal<String>,
     pub notice_visible: Signal<bool>,
+    // —— 投屏/相机访问横幅 ——
+    /// 有人正在看屏幕/摄像头：整条横幅显示/隐藏。
+    pub access_visible: Signal<bool>,
+    /// 横幅图标名（`screen_share` / `videocam`），跟着正在被访问的通道换。
+    pub access_icon: Signal<String>,
+    pub access_title: Signal<String>,
+    /// 横幅说明：谁在看、怎么停。
+    pub access_detail: Signal<String>,
     pub items: Signal<Vec<ThreadRow>>,
     pub empty_title: Signal<String>,
     pub empty_hint: Signal<String>,
@@ -592,6 +601,10 @@ impl Ui {
             save_path: signal(String::new()),
             notice: signal(String::new()),
             notice_visible: signal(false),
+            access_visible: signal(false),
+            access_icon: signal(String::new()),
+            access_title: signal(String::new()),
+            access_detail: signal(String::new()),
             items: signal(Vec::new()),
             empty_title: signal(String::new()),
             empty_hint: signal(String::new()),
@@ -675,6 +688,24 @@ impl Ui {
         self.sync_free_copy(app);
         self.sync_pick(app);
         self.sync_update(app);
+    }
+
+    /// 应用内访问横幅：有人正在看屏幕 / 摄像头时，窗口顶部常驻一条，右侧带「停止共享」。
+    ///
+    /// 与 [`Self::sync`] 分开：这条的来源是 web 层的全局访问状态，不是 `ChatApp` 里的数据，
+    /// 心跳在 [`crate::app::pump::Pump::flush_access`] 里按 `Active.version` 去重后调一次。
+    /// 平时（没人看、状态没变）一个字都不写，所以不会每 200ms 重建整条横幅。
+    pub fn set_access(&self, active: &Active) {
+        match active.banner() {
+            Some(banner) => {
+                put(self.access_icon, banner.icon.to_owned());
+                put(self.access_title, banner.title);
+                put(self.access_detail, banner.detail);
+                put(self.access_visible, true);
+            }
+            // 没人在看只把横幅收掉：标题与说明留着旧值无害，下次显示会先被 `put` 换掉。
+            None => put(self.access_visible, false),
+        }
     }
 
     /// 更新提示：四样内容只在提示挂出来的那一刻一齐换，开着期间不会被动到其他人的值。

@@ -37,11 +37,18 @@ pub fn root(ui: &Ui, tx: &Sender<Msg>, skin: Skin) -> Element {
     Element::stack()
         .fill()
         .child(
-            Element::row()
+            Element::col()
                 .fill()
-                .cross(Align::Stretch)
-                .child(sidebar::build(ui, tx, skin))
-                .child(thread::build(ui, tx, skin).weight(1.0)),
+                // 窗口最顶部那条「有人正在看你的屏幕」横幅：有人看就常驻，没人看就整条收起。
+                // 放在侧栏/消息区之上而不是消息区里面：被看的是整台电脑，不是某个会话。
+                .child(access_banner(ui, tx, skin))
+                .child(
+                    Element::row()
+                        .fill()
+                        .cross(Align::Stretch)
+                        .child(sidebar::build(ui, tx, skin))
+                        .child(thread::build(ui, tx, skin).weight(1.0)),
+                ),
         )
         .child(dialogs::offer(ui, tx))
         .child(dialogs::grant(ui, tx))
@@ -59,6 +66,56 @@ pub fn root(ui: &Ui, tx: &Sender<Msg>, skin: Skin) -> Element {
             let _ = sender.send(Msg::SendPaths(paths.to_vec()));
             let _ = ctx;
         })
+}
+
+/// 应用内访问横幅：有人正在看你的屏幕 / 摄像头时，常驻在窗口最顶部。
+///
+/// 与消息区上面那条一次性提示不同，这里**没有关闭按钮**——结束共享才是唯一出口。
+/// 给个「×」把横幅点掉，人还在看，只会带来虚假的安全感；真不想被看就点右边的停止。
+fn access_banner(ui: &Ui, tx: &Sender<Msg>, skin: Skin) -> Element {
+    let sender = tx.clone();
+    // 图标随通道换（屏幕 / 相机），用单元素 `host_signal` 重建；信号里只存图标名。
+    let icon = ui.access_icon.map(|name| vec![name.clone()]);
+    Element::row()
+        .width_match()
+        .padding_edges(Insets::new(16, 9, 16, 9))
+        .spacing(10)
+        .cross(Align::Center)
+        .bg_role_alpha(Role::Warning, 0.20)
+        .border_role(Role::Border, 1)
+        .border_edges(Edges::BOTTOM)
+        // 图标尺寸必须写死在 `host_signal` 上：它内部是个 `col().fill()` 容器，放进横排时
+        // 高度会 Match 到整条可用高度，把横幅一下撑满整个窗口。
+        .child(
+            Element::host_signal(icon, move |name: String| assets::md_icon(&name, skin.warning, 20))
+                .size(20, 20),
+        )
+        .child(
+            Element::col()
+                .weight(1.0)
+                .spacing(2)
+                .child(
+                    Element::label(ui.access_title)
+                        .font_size(theme::FONT_BODY)
+                        .font_weight(600)
+                        .fg_role(Role::Text)
+                        .max_lines(1)
+                        .truncate(Truncate::End),
+                )
+                .child(
+                    Element::label(ui.access_detail)
+                        .font_size(theme::FONT_META)
+                        .fg_role(Role::TextMuted)
+                        .max_lines(1)
+                        .truncate(Truncate::End),
+                ),
+        )
+        .child(
+            Element::button("停止共享").height(32).intent(Intent::Danger).on_click(move |_| {
+                let _ = sender.send(Msg::StopCast);
+            }),
+        )
+        .visible_signal(ui.access_visible)
 }
 
 /// 次要说明文字：单行、截断、走主题的弱化色。

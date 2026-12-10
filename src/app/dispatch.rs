@@ -192,6 +192,17 @@ impl Pump {
                 ctx.clipboard_set(&text);
                 ctx.toast_ok("已复制到剪贴板");
             }
+            Msg::StopCast => {
+                // 停在通道这一层：网页端会收到同一条 `stopped` 状态，播放器自己收摊，
+                // 与它在自己页面上点「停止投屏」完全等价。
+                let stopped = crate::web::cast::manager::stop_active();
+                crate::utils::trace_log::trace(&format!("dispatch StopCast: stopped={stopped}"));
+                if stopped == 0 {
+                    ctx.toast_err("现在没有正在进行的投屏或相机共享");
+                } else {
+                    ctx.toast_ok("已停止共享，网页端会立即断开");
+                }
+            }
             Msg::Notice(text) => self.state.borrow_mut().set_notice(Some(text)),
             Msg::DismissNotice => self.state.borrow_mut().set_notice(None),
         }
