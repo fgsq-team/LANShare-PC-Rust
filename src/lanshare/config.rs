@@ -178,6 +178,27 @@ impl Config {
         Self::dir().join("message_v2.db")
     }
 
+    /// 剪贴板落盘的缓存根目录（`<数据目录>/cache`）。
+    ///
+    /// 建不出来就退回数据目录：Ctrl+V 发张截图不该因为一个建不出来的子目录而整个失败，
+    /// 宁可文件摊在根目录里，也别让用户按了没反应。
+    pub fn cache_dir() -> PathBuf {
+        let dir = Self::dir().join("cache");
+        if std::fs::create_dir_all(&dir).is_ok() {
+            return dir;
+        }
+        Self::dir()
+    }
+
+    /// 粘贴来的位图落在 `cache/images` 下：与将来「清缓存」要扫的范围分开，删起来不误伤。
+    pub fn image_cache_dir() -> PathBuf {
+        let dir = Self::cache_dir().join("images");
+        if std::fs::create_dir_all(&dir).is_ok() {
+            return dir;
+        }
+        Self::dir()
+    }
+
     /// 读配置；文件不存在时返回默认值并立刻落盘（好让 `uniqueUUid` 稳定下来）。
     pub fn load() -> Self {
         let path = Self::config_path();

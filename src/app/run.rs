@@ -103,6 +103,14 @@ pub fn run() {
     });
     *pump.tx.borrow_mut() = Some(tx.clone());
 
+    // Ctrl+V 要在 `on_shortcut` 里发 `Msg::SendPaths`，而 `tx` 到下面 `let pump_tx = tx;`
+    // 就被移进网络泵线程了，所以这里先留一份（与下面 `si_tx` 同一写法）。
+    let paste_tx = tx.clone();
+    // 再拉一条按键观察线程：焦点在草稿框时 windui 的输入框会把 Ctrl+V 一律吞掉，
+    // 剪贴板里是文件（CF_HDROP）时界面上会毫无反应，只能从键态上补这一下。
+    // 详见 `app::paste`；它只认「前台是本进程 + 剪贴板有文件」，不碰文本与位图。
+    crate::app::paste::spawn_watch(tx.clone());
+
     // 系统右键菜单（utils::shell_menu）以 `"<exe>" "%1"` 启动本程序：首实例已在跑时，二次进程
     // 在 `main.rs` 的 `claim_instance` 处把 argv 转发进这个回调（UI 线程），等价原版 Qt 的
     // `QLocalServer` 转发 + `showDeviceSelecter`。app_id 必须与 main.rs 的 claim 完全一致。
@@ -245,6 +253,13 @@ pub fn run() {
             if event.pressed && event.ctrl && !event.alt && !event.meta && event.key == Key::Char('L') {
                 on_search();
                 return true;
+            }
+            // Ctrl+V 发剪贴板里的文件/图片。框架先派给焦点控件、没被消费才落到这里：
+            // 焦点在输入框时走控件自己的粘贴（文本粘贴 / `on_paste_image`），这条路不会
+            // 抢它的键。真正管这件事的是 `app::paste`——它统一了三个触发点（控件回调、
+            // 这里、按键观察线程），并做「同一次按键只发一遍」的去重。
+            if event.pressed && event.ctrl && !event.alt && !event.meta && event.key == Key::Char('V') {
+                return crate::app::from_clipboard(&paste_tx);
             }
             false
         })

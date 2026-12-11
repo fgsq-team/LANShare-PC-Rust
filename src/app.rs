@@ -44,6 +44,7 @@ mod feed;
 mod messages;
 mod msg;
 mod panels;
+mod paste;
 mod prefs;
 mod pump;
 mod run;
@@ -55,6 +56,7 @@ mod update;
 pub use msg::Msg;
 pub use prefs::{ChatMode, ThemePref};
 pub use run::run;
+pub(crate) use paste::from_clipboard;
 
 /// UI 心跳：搜索框过滤与跨天后的日期分隔条都靠它兜底，空闲时一次比较就返回。
 const TICK: Duration = Duration::from_millis(200);

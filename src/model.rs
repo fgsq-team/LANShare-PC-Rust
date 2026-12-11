@@ -314,8 +314,15 @@ impl Conversation {
     /// 只在切换会话 / 翻页 / 收尾时低频调用：把 `path.exists()` 这种系统调用
     /// 从每帧渲染热路径里拿掉，换回“同步不卡”。发送方自己发的文件不查
     /// （原版也只在接收侧报“文件已被删除”）。
+    ///
+    /// 方向在这里判，不靠 `element.received`：库里读回来的行 `received` 会被
+    /// `completed` 兜底置真（老数据 `recviced` 可能没写），拿它当“是不是接收侧”会把
+    /// 自己发的也 stat 一遍——源文件被删后，发出气泡的缩略图就没了。
     pub fn refresh_existence(&mut self) {
         for message in &mut self.messages {
+            if message.side != Side::Peer {
+                continue;
+            }
             if let Some(element) = message.file_mut() {
                 if element.completed && element.received && !element.path.as_os_str().is_empty() {
                     element.exists = Some(element.path.exists());
@@ -338,7 +345,11 @@ pub fn mode_label(mode: i32) -> &'static str {
     }
 }
 
-fn looks_like_image(name: &str) -> bool {
+/// 文件名是不是图片：只看扩展名，不碰磁盘。
+///
+/// 原来只给本模块的 `FileElement` 用，选择器预览也要判同一组扩展名，故放开到 crate 内——
+/// 两处各写一份表迟早会漂。
+pub(crate) fn looks_like_image(name: &str) -> bool {
     match name.rfind('.') {
         Some(dot) => IMAGE_SUFFIXES.contains(&name[dot + 1..].to_ascii_lowercase().as_str()),
         None => false,

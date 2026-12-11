@@ -47,6 +47,8 @@ windows = { version = "0.62", features = [
     "Win32_System_Threading",
     "Win32_Security",
     "Win32_UI_WindowsAndMessaging",
+    # Ctrl+V 发文件：焦点在草稿框时 windui 会把按键吞掉，只能自己看 VK 的按下沿。
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_NetworkManagement_IpHelper",
     "Win32_Networking_WinSock",
     "Win32_System_DataExchange",

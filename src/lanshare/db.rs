@@ -204,6 +204,25 @@ impl HistoryDb {
         Ok(())
     }
 
+    /// 收尾：把一行标成已完成，只改 `completed` / `progress` / `filePath` / `recviced`。
+    ///
+    /// 不重写整行——`insert` 会把 `timeStamp` 换成完成时刻，而历史按 `timeStamp` 排序，
+    /// 一条长传输收完会被顶到会话末尾。库里没有这一行（发送开始时没开「保存消息」，
+    /// 或这一行被清过）时退回插入，保证收尾后能看见。
+    pub fn mark_done(&self, entry: &Entry) -> rusqlite::Result<()> {
+        let changed = {
+            let connection = self.connection.lock().expect("历史库锁未被污染");
+            connection.execute(
+                "update message set completed=1, progress=100, filePath=?2, recviced=?3 where id=?1",
+                params![entry.id, entry.file_path, bool_int(entry.received)],
+            )?
+        };
+        if changed == 0 {
+            self.insert(entry)?;
+        }
+        Ok(())
+    }
+
     /// 取某台设备最近的 `limit` 条（按 `deviceId` 归属），返回按时间正序。
     pub fn recent(&self, device_id: &str, limit: i64) -> rusqlite::Result<Vec<Entry>> {
         let connection = self.connection.lock().expect("历史库锁未被污染");
@@ -545,6 +564,48 @@ mod tests {
         drop(db);
         let _ = std::fs::remove_file(&path);
     }
+    #[test]
+    fn mark_done_keeps_the_row_timestamp() {
+        let (db, path) = temp_db("mark-done");
+        let mut entry = Entry {
+            id: "s1".into(),
+            kind: TYPE_FILE,
+            message: "报错截图.png".into(),
+            device_name: "手机".into(),
+            device_id: "uuid-phone".into(),
+            is_file: true,
+            is_left: false,
+            file_path: r"C:\Shots\报错截图.png".into(),
+            file_size: 4096,
+            size_str: "4.0KB".into(),
+            progress: 0,
+            time_stamp: 1_700_000_000_000,
+            ..Default::default()
+        };
+        db.insert(&entry).unwrap();
+        // 发出侧：进度推到 99，收尾时标完成
+        db.touch_progress("s1", 99).unwrap();
+        entry.completed = true;
+        entry.progress = 100;
+        entry.time_stamp = 1_700_000_900_000; // 完成时刻，故意与完成写入时不同
+        db.mark_done(&entry).unwrap();
+
+        let list = db.recent("uuid-phone", 10).unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(list[0].completed, "收尾必须把 completed 置真，否则重启后显示发送失败");
+        assert_eq!(list[0].progress, 100);
+        assert_eq!(list[0].file_path, r"C:\Shots\报错截图.png", "源路径要留住，重新发送才找得到原件");
+        assert_eq!(list[0].time_stamp, 1_700_000_000_000, "收尾不能改时间戳，否则气泡会跳到会话末尾");
+        assert_eq!(db.count().unwrap(), 1, "收尾是原地改写，不能插出重复行");
+
+        // 库里没有这行（发送开始时没开「保存消息」）时退回插入，收尾后仍能看见
+        let orphan = Entry { id: "s2".into(), kind: TYPE_FILE, device_id: "uuid-phone".into(), completed: true, is_file: true, progress: 100, time_stamp: 2, ..Default::default() };
+        db.mark_done(&orphan).unwrap();
+        assert_eq!(db.count().unwrap(), 2);
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
 
     #[test]
     fn same_id_is_replaced_not_dropped() {

@@ -1,5 +1,7 @@
 //! 各个对话框面板的状态：接收确认、网页授权、二维码、自由复制、选设备发送。
 
+use std::path::PathBuf;
+
 use crate::lanshare::walk::size_str;
 use crate::lanshare::ReceiveOffer;
 use crate::model::Conversation;
@@ -8,6 +10,9 @@ use crate::app::{ip_sort_key, ChatApp};
 
 /// 「选择设备发送」的说明行最多列几个文件名，多了用「等 N 项」收尾。
 const PICKER_PREVIEW: usize = 5;
+
+/// 选择器里最多预览几张图：对话框只有 380 宽，再多也排不下，而这次要发的往往就是那一两张。
+const PICKER_THUMBS: usize = 4;
 
 impl ChatApp {
     pub fn pending_offer(&self) -> Option<&ReceiveOffer> {
@@ -53,6 +58,24 @@ impl ChatApp {
             text.push_str(" 等");
         }
         text
+    }
+
+    /// 选择器里要画预览的那几张图：扩展名像图片的，最多 `PICKER_THUMBS` 张，保持原顺序。
+    ///
+    /// 同上面 `picker_files`：纯字符串判断，不 `stat` 也不读内容——这行每次同步都重算。
+    /// 剪贴板里的图在上阶段已落进 `Config::image_cache_dir()`，于是这里拿到的仍是真实路径，
+    /// 引用它就能画出「要发的是哪张图」，不必再拷一份。
+    pub fn picker_thumbs(&self) -> Vec<PathBuf> {
+        let Some(paths) = self.pick_paths.as_ref() else { return Vec::new() };
+        paths
+            .iter()
+            .filter(|path| match path.file_name() {
+                Some(name) => crate::model::looks_like_image(&name.to_string_lossy()),
+                None => false,
+            })
+            .take(PICKER_THUMBS)
+            .cloned()
+            .collect()
     }
 
     /// 对话框里的设备行：当前在线设备对应的会话，按 IP 数值再端口升序（与侧栏同一套口径）。

@@ -553,10 +553,21 @@ impl Engine {
         Ok(infos)
     }
 
-    /// 传输结束：广播事件，成功时向网页播报。
+    /// 传输结束：广播事件，成功时把历史行补成已完成，并向网页播报。
+    ///
+    /// 落库放在这里而不是 `finish()`：发出侧的 V4 / V5 / legacy 三条成功收尾最后都
+    /// 汇到这里（`finish()` 只有接收侧在调）。此前发出侧只广播不落库，行上的
+    /// `completed` 永远是 0，重启后从库里重建就成了「发送失败」。
     pub fn publish_finish(&self, id: &str, ok: bool, path: &str, _error: &str) {
         self.release_cancel(id);
         let tracked = self.forget_active(id);
+        // 路径为空时不动库里的 filePath：发送侧那一列存的是源文件路径，抹掉会让
+        // 「重新发送」找不到原件
+        if let (true, Some(info)) = (ok, tracked.as_ref()) {
+            if !path.is_empty() {
+                self.note_file_done(info, path);
+            }
+        }
         self.publish(NetEvent::Finish { id: id.to_string(), ok, path: path.to_string() });
         // 原版只在**成功**时推 WS，而且 V4/V5 一律不带本机路径（网页看不到本机文件系统）、
         // `messageType` 恒为 2（文件）；`isLeft` 由收发方向决定气泡靠哪边
@@ -565,11 +576,8 @@ impl Engine {
         }
     }
 
-    /// 一条传输的完整收尾：成功时补历史行的路径与 100% 进度。
+    /// 一条传输的完整收尾。落库已并入 `publish_finish`，这里只留一个语义入口。
     pub fn finish(&self, info: &TransferInfo, ok: bool, path: &str) {
-        if ok && !path.is_empty() {
-            self.note_file_done(info, path);
-        }
         self.publish_finish(&info.id, ok, path, "");
     }
 
@@ -714,7 +722,9 @@ impl Engine {
         }
     }
 
-    /// 完成时补路径与 100% 进度。
+    /// 完成时补路径与 100% 进度（发出、接收两侧共用）。
+    ///
+    /// `received` 只在接收侧置真：发送方的源文件被自己删掉不该在气泡上报「文件已被删除」。
     pub fn note_file_done(&self, info: &TransferInfo, path: &str) {
         let entry = Entry {
             id: info.id.clone(),
@@ -729,14 +739,14 @@ impl Engine {
             dev_mode: info.device.mode as i64,
             file_path: path.to_string(),
             completed: true,
-            received: true,
+            received: !info.sending,
             file_size: info.length,
             size_str: size_str(info.length),
             time_stamp: now_ms(),
             progress: 100,
             ..Default::default()
         };
-        self.write_history(&entry);
+        self.write_history_done(&entry);
     }
 
     fn write_history(&self, entry: &Entry) {
@@ -746,6 +756,18 @@ impl Engine {
         let mut guard = self.history.lock().expect("历史库锁未被污染");
         if let Some(db) = guard.as_mut() {
             let _ = db.insert(entry);
+        }
+    }
+
+    /// 完成态写库：只改完成那几列，不动 `timeStamp`（历史按它排序，整行重写会把一条
+    /// 长传输顶到会话末尾）。库里没有这行时退回插入。
+    fn write_history_done(&self, entry: &Entry) {
+        if !self.config().save_message {
+            return;
+        }
+        let mut guard = self.history.lock().expect("历史库锁未被污染");
+        if let Some(db) = guard.as_mut() {
+            let _ = db.mark_done(entry);
         }
     }
 
@@ -1171,5 +1193,41 @@ mod tests {
         receiver.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(root);
+    }
+    /// 发出侧收尾必须落库成「已完成」：只广播不落库的话，重启后历史里就成了发送失败。
+    #[test]
+    fn a_successful_send_marks_the_history_row_done() {
+        let engine = engine();
+        let path = std::env::temp_dir().join(format!("lanshare-sent-done-{}-{}.db", std::process::id(), now_ms()));
+        let _ = std::fs::remove_file(&path);
+        *engine.history.lock().expect("历史库锁未被污染") = Some(HistoryDb::open(&path).unwrap());
+
+        let device = Device { name: "手机".into(), uuid: "uuid-phone".into(), ..Default::default() };
+        let info = TransferInfo {
+            id: "s1".into(),
+            device,
+            name: "报错截图.png".into(),
+            length: 5,
+            is_dir: false,
+            sending: true,
+        };
+        // 与 `send_files` 一致：开始时登记待播报表并落一行进度 0 的历史
+        engine.note_active(&info);
+        engine.note_file(&info, false, 0, r"C:\Shots\报错截图.png");
+        engine.publish_progress(&info.id, 99);
+        let started_at = engine.history_of("uuid-phone", 10)[0].time_stamp;
+
+        // 发出侧的成功收尾只走 `publish_finish`（V4/V5/legacy 三条路都一样）
+        engine.publish_finish(&info.id, true, r"C:\Shots\报错截图.png", "");
+
+        let rows = engine.history_of("uuid-phone", 10);
+        assert_eq!(rows.len(), 1, "收尾是原地改写，不能多出一行");
+        assert!(rows[0].completed, "completed 落库为真，重启后才不会显示发送失败");
+        assert_eq!(rows[0].progress, 100);
+        assert_eq!(rows[0].file_path, r"C:\Shots\报错截图.png", "源路径要留住，重新发送才找得到原件");
+        assert_eq!(rows[0].time_stamp, started_at, "收尾不能改时间戳，否则气泡会跳到会话末尾");
+
+        *engine.history.lock().expect("历史库锁未被污染") = None;
+        let _ = std::fs::remove_file(&path);
     }
 }

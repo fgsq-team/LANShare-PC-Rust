@@ -58,6 +58,7 @@ fn tool_button(label: &str, icon: &'static [u8], message: Msg, tx: &Sender<Msg>)
 /// 多行输入框。原版给的是 150 的固定高，本窗口矮一些，取 `COMPOSER_HEIGHT`。
 fn input(ui: &Ui, tx: &Sender<Msg>) -> Element {
     let sender = tx.clone();
+    let paste = tx.clone();
     Element::text_input(ui.draft, ui.placeholder)
         .multiline()
         .wrap(true)
@@ -66,6 +67,15 @@ fn input(ui: &Ui, tx: &Sender<Msg>) -> Element {
         .focus_when(ui.focus_draft)
         .on_submit(move |_| {
             let _ = sender.send(Msg::Send);
+        })
+        // 草稿框聚焦时 Ctrl+V 由控件自己处理（windui 的 Ctrl+V 分支一律吞键），冒不到
+        // `App::on_shortcut`：剪贴板里的位图只能从这里接到。
+        //
+        // 只把「被按到了」这件事转给 `app::paste` 的统一入口——落盘、发 `Msg::SendPaths`、
+        // 与 `on_shortcut` / 按键观察线程去重都在那边。剪贴板里的文件不走这个回调
+        // （`CF_HDROP` 不是位图，控件不会叫它），那条路由 `app::paste` 的观察线程补。
+        .on_paste_image(move |_ctx, _image| {
+            crate::app::from_clipboard(&paste);
         })
 }
 

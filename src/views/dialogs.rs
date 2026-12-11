@@ -9,9 +9,15 @@ use crate::app::Msg;
 use crate::assets;
 use crate::theme;
 use crate::theme::Skin;
-use super::state::{PickRow, Ui};
+use super::state::{PickRow, PickThumb, Ui};
 use super::caption;
 use super::device_avatar;
+
+/// 选择器里预览缩略图的边长。
+///
+/// 比消息区那 160 的图小得多：对话框总宽 380、面板左右各留 24，正文只剩 332，
+/// 4 张 64 的图连间距一共 280，排得下且看得出来是哪张。
+const PICK_THUMB: i32 = 64;
 
 /// 接收确认：列出待发文件与总大小。拒绝时引擎会回 `1103`。
 ///
@@ -291,12 +297,20 @@ pub fn picker(ui: &Ui, tx: &Sender<Msg>, skin: Skin) -> Element {
     )
 }
 
-/// 选择器正文：顶上那句待发清单，底下一排可点的设备行。
+/// 选择器正文：顶上那句待发清单、待发图片的预览条，底下一排可点的设备行。
 ///
 /// 行表用键控列表：设备上下线会改行集，但开着对话框期间大多数同步一行都没变，
 /// `put` 比过值就不会重建。
+///
+/// 预览条单挂一个 `host_signal`：`dialog_panel` 的正文是建树那一刻就定下来的静态子树，
+/// 不绑信号的内容不会因为「解码完成」而自行重画。绑上去的信号里除了路径还带着就绪态，
+/// 值一变，这一排才整排重建并换上图（`PickThumb` 的注释里有完整理由）。
 fn picker_body(ui: &Ui, tx: &Sender<Msg>, skin: Skin) -> Element {
     let sender = tx.clone();
+    // `host_signal` 的容器是竖排 `col().fill()`，一个数据项占一行；这里要的是横着的
+    // 一排，于是把整批缩略图当成「一项」交给它，由 `thumb_row` 自己排。
+    let thumbs = ui.pick_thumbs.map(|list| vec![list.clone()]);
+    let has_thumbs = ui.pick_thumbs.map(|list| !list.is_empty());
     Element::col()
         .width_match()
         .spacing(10)
@@ -307,6 +321,14 @@ fn picker_body(ui: &Ui, tx: &Sender<Msg>, skin: Skin) -> Element {
                 .line_height(1.5)
                 .width_match(),
         )
+        // 尺寸必须写死在 `host_signal` 上：它内部是 `col().fill()`，不给定高度就会
+        // Match 到对话框剩余高度。没有待发图片时整排不可见，不留一行空白。
+        .child(
+            Element::host_signal(thumbs, |list: Vec<PickThumb>| thumb_row(&list))
+                .width_match()
+                .height(PICK_THUMB)
+                .visible_signal(has_thumbs),
+        )
         // 行键就是点击要带回的目标，「全部设备」那行是 `None`，与任何会话号都不重号。
         // `list_signal` 自带 `fill`，再罩一层 `scroll` 会是双滚动条，直接给它定个上限。
         .child(
@@ -314,6 +336,28 @@ fn picker_body(ui: &Ui, tx: &Sender<Msg>, skin: Skin) -> Element {
                 .width_match()
                 .max_height(300),
         )
+}
+
+/// 一排待发图片的预览，最多 4 格。
+///
+/// 解码任务在行构建时投：本行只挂着 `host_signal`，数据（含就绪态）不变就不重建，
+/// 所以既不会每次同步都白投一轮，也不会漏掉新出现的那张图。没就绪（或解不出来）的那格
+/// 画同尺寸的圆角深色块，等回包落地、这一排重建后再换上图。
+fn thumb_row(list: &[PickThumb]) -> Element {
+    let mut row = Element::row().width_match().height(PICK_THUMB).spacing(8);
+    for thumb in list {
+        if !thumb.ready {
+            assets::queue_thumb(&thumb.path, PICK_THUMB);
+        }
+        row = row.child(match assets::thumbnail_element(&thumb.path, PICK_THUMB) {
+            Some(image) => image,
+            None => Element::stack()
+                .size(PICK_THUMB, PICK_THUMB)
+                .corner(theme::THUMB_RADIUS)
+                .bg(theme::IMAGE_HOLD_BG),
+        });
+    }
+    row
 }
 
 /// 一行目标设备。

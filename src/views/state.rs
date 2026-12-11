@@ -182,6 +182,19 @@ impl PickRow {
     }
 }
 
+/// 选择器里的一格待发图片预览。
+///
+/// 为什么把「就绪态」也塞进数据里（而不是行构建时现问缓存）：`host_signal` 只在信号
+/// **版本**变了才重建子树，而版本只在 [`put`] 发现值不等时才动。光存路径的话，后台解码
+/// 完成那一下路径还是那条路径，值没变、版本不动，图就永远换不上去——与 [`ImageCard`]
+/// 的 `ready` 是同一个理由。
+#[derive(Clone, Debug, PartialEq)]
+pub struct PickThumb {
+    pub path: PathBuf,
+    /// 后台解码是否已就绪（含「解不出来」这个确定结论）。
+    pub ready: bool,
+}
+
 /// 气泡的三种形态，与原版 `TextBubble` / `FileBubble` / `ImageBubble` 一一对应。
 #[derive(Clone, Debug, PartialEq)]
 pub enum Shape {
@@ -465,6 +478,21 @@ fn put<T: PartialEq + Clone + 'static>(sig: Signal<T>, value: T) {
     }
 }
 
+/// 选择器那排图片预览的数据：路径 + 就绪态。
+///
+/// 就绪态每轮都重新问一次缓存（纯内存查表，不碰磁盘）：解码回包经 `Msg::ThumbsReady`
+/// 落地后，下一次同步就会把 `ready` 从假改成真，那一排随之重建换图。
+/// 投解码任务不在这里——它在视图层的行构建里投，只有这一排真建出来才投。
+fn pick_thumbs(app: &ChatApp) -> Vec<PickThumb> {
+    app.picker_thumbs()
+        .into_iter()
+        .map(|path| {
+            let ready = crate::assets::thumb_ready(&path);
+            PickThumb { path, ready }
+        })
+        .collect()
+}
+
 /// 界面状态的全部信号。控件在建树时拿走它们的副本（`Signal` 是 `Copy` 的句柄），
 /// 之后应用只通过 [`Ui::sync`] 改动它们。
 #[derive(Clone, Copy)]
@@ -541,6 +569,8 @@ pub struct Ui {
     pub pick_open: Signal<bool>,
     /// 顶部那句「待发 N 项：…」。
     pub pick_files: Signal<String>,
+    /// 顶上那排待发图片的预览。空 = 这批里没有图，整排不画。
+    pub pick_thumbs: Signal<Vec<PickThumb>>,
     pub pick_rows: Signal<Vec<PickRow>>,
     pub settings_open: Signal<bool>,
     /// 「清空所有消息」确认框的开关。
@@ -637,6 +667,7 @@ impl Ui {
             free_copy_text: signal(String::new()),
             pick_open: signal(false),
             pick_files: signal(String::new()),
+            pick_thumbs: signal(Vec::new()),
             pick_rows: signal(Vec::new()),
             settings_open: signal(false),
             clear_all_open: signal(false),
@@ -736,6 +767,7 @@ impl Ui {
         rows.extend(devices.into_iter().map(PickRow::of));
         put(self.pick_rows, rows);
         put(self.pick_files, app.picker_files());
+        put(self.pick_thumbs, pick_thumbs(app));
         put(self.pick_open, true);
     }
 

@@ -291,4 +291,27 @@ mod tests {
         let ips: Vec<&str> = app.picker_rows().iter().map(|row| row.device.ip.as_str()).collect();
         assert_eq!(ips, ["10.0.0.10", "192.168.1.1"]);
     }
+
+    /// 预览只挑图片：大小写不敏感、最多 4 张、保持原顺序；没有待发路径就是空。
+    ///
+    /// 挑图的判据与文件列表里那套扩展名表同源（`model::looks_like_image`），不另立一份。
+    #[test]
+    fn picker_thumbs_keeps_only_the_first_four_images() {
+        let mut app = merged_app(vec![peer("a", "10.0.0.9")]);
+        let paths: Vec<PathBuf> = ["甲.pdf", "一.PNG", "二.jpg", "三", "四.webp", "五.bmp"]
+            .into_iter()
+            .map(|name| PathBuf::from(format!("D:/tmp/{name}")))
+            .collect();
+
+        app.send_paths(&paths);
+
+        // 「三」没有扩展名、「甲.pdf」不是图片，都被滤掉；剩下 4 张正好占满预览。
+        let thumbs: Vec<String> =
+            app.picker_thumbs().iter().map(|path| path.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(thumbs, ["一.PNG", "二.jpg", "四.webp", "五.bmp"]);
+
+        // 关掉选择器后那批路径就没了，预览自然也该空。
+        app.close_picker();
+        assert!(app.picker_thumbs().is_empty(), "没有待发路径就没有预览");
+    }
 }
