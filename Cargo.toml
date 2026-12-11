@@ -28,12 +28,20 @@ cipher = "0.5"
 md-5 = "0.11"
 rusqlite = { version = "0.42.0", features = ["bundled"] }
 windui = "0.33"
+# 托盘与桌面通知全走 windui 自己的后端（0.32 起原生：Windows Shell_NotifyIcon、
+# Linux D-Bus StatusNotifierItem + freedesktop Notifications），不额外拉 tray-icon / notify-rust。
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "gif", "webp", "bmp", "tiff", "png"] }
 # JPEG 缩略图走 `image` 纯 Rust 解码（曾因 macOS 上 turbojpeg 的 cmake 源码构建太麻烦而移除）。
 sha1 = "0.11.0"
 base64 = "0.23.1"
 # 只要 SVG 渲染：二维码在界面里是矢量画的，顺带避免 qrcode 的 image 特性把依赖面撑大。
 qrcode = { version = "0.14.1", default-features = false, features = ["svg"] }
+
+# 网页投屏 / 远程相机：编码流水线（pipeline）跨平台共用 openh264，从源码用 cc 构建，
+# 不需要系统装 FFmpeg。xcap 在 Windows 走 WGC、Linux 走 X11 兜底，两个平台都要能编。
+# 采集后端（DXGI / Media Foundation / mutter / V4L2）才按 platform 隔离，见下面两段 target deps。
+openh264 = "0.9"
+xcap = { version = "0.9", features = ["wgc"] }
 
 # 只保留引擎需要的几样 Win32 能力：时区、电量、网卡，图片预览「复制到剪贴板」的位图通路
 # （CF_DIB 手写 DIB 交给 SetClipboardData——arboard 这类 crate 装不上，见 utils::clipboard），
@@ -65,11 +73,6 @@ windows = { version = "0.62", features = [
     "Win32_System_Com",
 ] }
 
-# 网页投屏 / 远程相机：采集与编码目前只有 Windows 后端，用 cfg 隔离，
-# Linux / macOS 不加这些依赖，保持原来的单二进制发布形态不变。
-# openh264 从源码用 cc 构建，不需要系统装 FFmpeg；xcap 抓屏、nokhwa 取摄像头。
-openh264 = "0.9"
-xcap = { version = "0.9", features = ["wgc"] }
 # 缩放不用第三方库：`fast_image_resize` 按「像素类型 × 方向 × 指令集」各生成
 # 一份 SIMD kernel，泛型内联后全部实例化进我们的编译单元，光它加 rayon 就
 # 6.04 MB（v2.1.0 体积增量的 86%）。投屏只需要「4 通道、任意比例、面积平均」
@@ -79,11 +82,21 @@ xcap = { version = "0.9", features = ["wgc"] }
 nokhwa = { version = "0.10", features = ["input-msmf"] }
 
 # 资源管理器右键菜单（utils::shell_menu）写 HKCU 注册表用；版本与 Cargo.lock 里
-# embed-resource 传递依赖的那份保持一致，不引入新的编译期开销。
+# embed-resource 传递依赖的那份保持一致，不引入新的编译期开销。放 cfg(windows) 段——
+# 它在非 Windows 上编不过。
 winreg = "0.56.0"
 
-# Linux 托盘与桌面通知走 windui 自己的后端（0.32 起原生：D-Bus StatusNotifierItem + freedesktop
-# Notifications），不再额外拉 tray-icon / notify-rust。
+# Linux：屏幕走 mutter 私有 ScreenCast 接口（zbus blocking）拿 PipeWire node，
+# 取流交给 gst-launch 子进程（裸 BGRA 走 stdout），不直接绑 pipewire crate——
+# 那样就得装 libpipewire-0.3-dev，还要自己处理 DMA-BUF 映射。
+# 相机也走 gst（v4l2src → jpegdec/videoconvert → BGRA），**不用 nokhwa**：它的
+# V4L2 后端自己重建格式表，虚拟摄像头（Droidcam / v4l2loopback）不实现帧间隔
+# 枚举，表就整张为空，`fulfill` 对任何请求都返回 None，报
+# "Could not get device property CameraFormat: Failed to Fufill"。
+# v4l 只用来读设备当前格式与分辨率，很轻。
+[target.'cfg(target_os = "linux")'.dependencies]
+v4l = "0.14"
+zbus = { version = "5", features = ["blocking-api"] }
 
 # 把 LANShare 图标嵌进 exe（资源管理器/快捷方式显示），仅 Windows 构建期需要。
 [target.'cfg(windows)'.build-dependencies]

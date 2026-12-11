@@ -1,15 +1,20 @@
 //! 采集与编码后端。协议层只认 `Channel` 的几个回调，采集怎么来与它无关。
 //!
-//! 目前只有 Windows 实现：屏幕走 xcap(GDI/WGC)，相机走 nokhwa(Media Foundation)，
-//! 编码统一用 openh264（从源码编译，不需要系统装 FFmpeg）。Linux / macOS 回一个
-//! `error` 状态，网页端会把按钮文字显示成「失败：…」，不会假装能推流。
+//! 顶层 `start()` 只做平台分发，下面两个模块各自负责「帧从哪来」：
+//! - `win`：DXGI 桌面复制 → xcap 兜底，相机走 Media Foundation；
+//! - `lin`：mutter ScreenCast + PipeWire(gst) → xcap(X11) 兜底，相机走 V4L2。
+//!
+//! 帧拿到之后的事情（缩放、编码、封装、分发）全在 `pipeline`，两个平台共用。
+//! macOS 没有采集实现，`start()` 会回一个 error 状态，网页端把按钮显示成
+//! 「失败：…」，不会假装能推流。
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use crate::lanshare::Engine;
 
 use super::manager::{Channel, Kind};
+use super::pipeline;
 
 /// 采集线程入口。由 `Channel::spawn_capture` 在独立线程里调用。
 pub fn start(kind: Kind, front: bool, channel: Arc<Channel>, generation: u64, stop: Arc<AtomicBool>, engine: Arc<Engine>) {
@@ -23,12 +28,24 @@ pub fn start(kind: Kind, front: bool, channel: Arc<Channel>, generation: u64, st
         }
         return;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let result = lin::capture(kind, front, &channel, generation, &stop, &engine);
+        crate::utils::trace_log::trace(&format!("cast {} 采集返回 gen={generation}: {result:?}", kind.label()));
+        match result {
+            Ok(()) => channel.on_capture_stopped(generation),
+            Err(message) => channel.on_capture_error(generation, message),
+        }
+        return;
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (front, stop, engine);
         channel.on_capture_error(generation, format!("{} 采集暂未在此平台实现", kind.label()));
     }
 }
+
+// ———————————————————————————— Windows ————————————————————————————
 
 #[cfg(windows)]
 mod win {
@@ -37,25 +54,13 @@ mod win {
     use openh264::encoder::{
         BitRate, Encoder, EncoderConfig, FrameRate, FrameType, IntraFramePeriod, Profile, RateControlMode, UsageType,
     };
-    use openh264::formats::{BgraSliceU8, RgbSliceU8, RgbaSliceU8, YUVBuffer};
+    use openh264::formats::{RgbaSliceU8, YUVBuffer};
     use openh264::OpenH264API;
 
     use super::*;
     use crate::web::cast::fmp4::{collect_config, to_avcc_sample, H264Mp4Muxer};
+    use crate::web::cast::pipeline::{Captured, Mailbox, Pixels, Pump};
     use crate::web::cast::scale::BoxScaler;
-
-    /// 编码器超时不出帧时重发上一帧的间隔（文档 6.1）。
-    const REPEAT_AFTER: Duration = Duration::from_millis(200);
-    /// 桌面静止（DXGI 没有新帧）时补一帧的间隔。画面不动时补帧只是为了让
-    /// 媒体时间线继续走，10fps 就够；真当 30fps 补，CPU 全花在编同一张图上。
-    const STATIC_REPEAT: Duration = Duration::from_millis(100);
-    /// 长边上限。文档 5.1 / 5.2 给手机端定的是 1280，但 PC 上 CPU 能压住更高：
-    /// 1920 长边（1080p）在 DXGI + 汇编 openh264 下单帧还在 30fps 预算内，
-    /// 文字和窗口边缘明显比 720p 干净。更高（2K/4K）缩放和编码就吃不住了。
-    const MAX_LONG_SIDE: u32 = 1920;
-    /// 屏幕编码帧率（文档要求 30）。采集挪到 WGC 回调线程后，主循环只剩缩放+编码，
-    /// 720p 上实测能压住 30fps，关键帧间隔（1 秒）也随之落在正确节奏上。
-    const SCREEN_FPS: u32 = 30;
 
     pub(super) fn capture(
         kind: Kind,
@@ -70,7 +75,7 @@ mod win {
         let _ = engine;
         crate::utils::trace_log::trace(&format!("cast start kind={} front={front}", kind.label()));
         if std::env::var_os("LANSHARE_CAST_TEST").is_some() {
-            return test_pattern(channel, generation, stop);
+            return pipeline::test_pattern(channel, generation, stop);
         }
         match kind {
             Kind::Screen => screen(channel, generation, stop),
@@ -78,394 +83,7 @@ mod win {
         }
     }
 
-    /// 按文档 5.1：长边 ≤1280，等比缩放，宽高取偶数。
-    fn target_size(width: u32, height: u32) -> (u32, u32) {
-        let long = width.max(height).max(1);
-        let scale = (MAX_LONG_SIDE as f64 / long as f64).min(1.0);
-        let w = ((width as f64 * scale) as u32) & !1u32;
-        let h = ((height as f64 * scale) as u32) & !1u32;
-        (w.max(2), h.max(2))
-    }
-
-    /// 码率公式（文档 5.4）：clamp(w*h*fps/4, 1.5M, 上限)。
-    ///
-    /// 上限随分辨率走：手机端 720p 的 5M 足够，但同样 5M 铺到 1080p（像素多 2.25 倍）
-    /// 会明显发糊——提高分辨率却不给码率，等于把清晰度又还回去了。
-    /// 1080p30 按公式是 15.5M，压到 8M 是「清晰度 / 局域网带宽」的折中。
-    fn bitrate(width: u32, height: u32, fps: u32) -> u32 {
-        let raw = (width as u64 * height as u64 * fps as u64 / 4).max(1_500_000);
-        let cap = if width.max(height) > 1280 { 8_000_000 } else { 5_000_000 };
-        raw.min(cap) as u32
-    }
-
-    // —————————————————————— 编码泵 ——————————————————————
-
-    struct Pump<'a> {
-        encoder: Encoder,
-        muxer: H264Mp4Muxer,
-        channel: &'a Arc<Channel>,
-        generation: u64,
-        width: u16,
-        height: u16,
-        rotate: i32,
-        codec_config: Vec<u8>,
-        last_sample: Option<Vec<u8>>,
-        /// 上一帧的 YUV，供桌面静止时「重新编一次」用（1.4MB，比存 14.7MB 的 BGRA 省）。
-        last_yuv: Option<YUVBuffer>,
-        last_pts_us: i64,
-        last_emit: Instant,
-        first_pts_us: Option<i64>,
-        /// 诊断用：循环次数 / 真正出片数，用来区分「抓屏慢」和「编码器跳帧」。
-        kind: Kind,
-        /// 诊断用：单帧编码耗时（全部 / 关键帧）与超慢帧计数。
-        stage_resize: u64,
-        stage_encode: u64,
-        stage_enc: u64,
-        stage_enc_pack: u64,
-        enc_ms_total: u64,
-        enc_ms_max: u64,
-        slow: u64,
-        slow_key: u64,
-        last_key: bool,
-        ticks: u64,
-        emitted: u64,
-        repeats: u64,
-        report_at: Instant,
-    }
-
-    impl<'a> Pump<'a> {
-        fn new(
-            kind: Kind,
-            width: u32,
-            height: u32,
-            rotate: i32,
-            fps: u32,
-            channel: &'a Arc<Channel>,
-            generation: u64,
-        ) -> Result<Self, String> {
-            // 实测调参结论：openh264 的多线程（需切片配置）与复杂度档位在 720p 上
-            // 几乎没有差别（33~36ms），真正决定速度的是「别让两条采集会话抢 CPU」。
-            let config = EncoderConfig::new()
-                .rate_control_mode(RateControlMode::Bitrate)
-                .bitrate(BitRate::from_bps(bitrate(width, height, fps)))
-                .max_frame_rate(FrameRate::from_hz(fps as f32))
-                .intra_frame_period(IntraFramePeriod::from_num_frames(fps))
-                // 必须允许跳帧，否则 openh264 的码率控制直接失效（编码器会打印
-                // "bitrate can't be controlled ... without enabling skip frame"），
-                // 5.4 的码率上限就成了一句空话。跳帧后 PTS 仍是真实值，时间线不受影响。
-                .skip_frames(true)
-                .profile(Profile::Baseline)
-                .usage_type(match kind {
-                    Kind::Screen => UsageType::ScreenContentRealTime,
-                    Kind::Camera => UsageType::CameraVideoRealTime,
-                });
-            let encoder = Encoder::with_api_config(OpenH264API::from_source(), config)
-                .map_err(|error| format!("H.264 编码器初始化失败：{error}"))?;
-            Ok(Self {
-                encoder,
-                muxer: H264Mp4Muxer::new(width as u16, height as u16, fps),
-                channel,
-                generation,
-                width: width as u16,
-                height: height as u16,
-                rotate,
-                codec_config: Vec::new(),
-                last_sample: None,
-                last_yuv: None,
-                last_pts_us: 0,
-                last_emit: Instant::now(),
-                first_pts_us: None,
-                kind,
-                stage_resize: 0,
-                stage_encode: 0,
-                stage_enc: 0,
-                stage_enc_pack: 0,
-                enc_ms_total: 0,
-                enc_ms_max: 0,
-                slow: 0,
-                slow_key: 0,
-                last_key: false,
-                ticks: 0,
-                emitted: 0,
-                repeats: 0,
-                report_at: Instant::now(),
-            })
-        }
-
-        fn push_rgba(&mut self, rgba: &[u8], pts_us: i64) -> Result<(), String> {
-            let source = RgbaSliceU8::new(rgba, (self.width as usize, self.height as usize));
-            let yuv = YUVBuffer::from_rgba8_source(source);
-            let t = Instant::now();
-            let result = self.encode(&yuv, pts_us);
-            self.note_encode(t.elapsed());
-            self.last_yuv = Some(yuv);
-            result
-        }
-
-        /// DXGI 桌面复制直接给 BGRA，openh264 有现成的 BGRA 入口，连通道交换都不用做。
-        fn push_bgra(&mut self, bgra: &[u8], pts_us: i64) -> Result<(), String> {
-            let source = BgraSliceU8::new(bgra, (self.width as usize, self.height as usize));
-            let yuv = YUVBuffer::from_bgra8_source(source);
-            let t = Instant::now();
-            let result = self.encode(&yuv, pts_us);
-            self.note_encode(t.elapsed());
-            self.last_yuv = Some(yuv);
-            result
-        }
-
-        fn push_rgb(&mut self, rgb: &[u8], pts_us: i64) -> Result<(), String> {
-            let source = RgbSliceU8::new(rgb, (self.width as usize, self.height as usize));
-            let yuv = YUVBuffer::from_rgb8_source(source);
-            let t = Instant::now();
-            let result = self.encode(&yuv, pts_us);
-            self.note_encode(t.elapsed());
-            self.last_yuv = Some(yuv);
-            result
-        }
-
-        fn encode(&mut self, yuv: &YUVBuffer, pts_us: i64) -> Result<(), String> {
-            // 有人需要关键帧（新客户端接入 / 某客户端刚清空队列）就立刻补一个 IDR，
-            // 让它们不用等到下一个自然关键帧。
-            if self.channel.take_idr_request() {
-                self.encoder.force_intra_frame();
-            }
-            let t_inner = Instant::now();
-            let (key_frame, data) = {
-                let stream = self.encoder.encode(yuv).map_err(|error| format!("H.264 编码失败：{error}"))?;
-                let key_frame = matches!(stream.frame_type(), FrameType::IDR | FrameType::I);
-                (key_frame, stream.to_vec())
-            };
-            self.stage_enc += t_inner.elapsed().as_micros() as u64;
-            self.last_key = key_frame;
-            if data.is_empty() {
-                return Ok(());
-            }
-
-            // 编码器会在关键帧里带上 SPS/PPS，攒齐后生成 init segment 并广播 streaming。
-            if !self.muxer.is_ready() {
-                let mut sps = Vec::new();
-                let mut pps = Vec::new();
-                collect_config(&data, &mut sps, &mut pps);
-                for nal in sps.iter().chain(pps.iter()) {
-                    self.codec_config.extend_from_slice(&[0, 0, 0, 1]);
-                    self.codec_config.extend_from_slice(nal);
-                }
-                if !sps.is_empty() && !pps.is_empty() && self.muxer.set_codec_config(&self.codec_config) {
-                    let mime = self.muxer.mime().unwrap_or_default().to_owned();
-                    let init = self.muxer.init_segment().unwrap_or_default().to_vec();
-                    self.channel.on_capture_started(
-                        self.generation,
-                        self.width as u32,
-                        self.height as u32,
-                        self.rotate,
-                        mime,
-                        init,
-                    );
-                }
-            }
-            if !self.muxer.is_ready() {
-                return Ok(());
-            }
-            // 首帧必须是关键帧，否则新客户端要等更久才能解出画面。
-            let Some(sample) = to_avcc_sample(&data) else { return Ok(()) };
-            if self.first_pts_us.is_none() {
-                if !key_frame {
-                    return Ok(());
-                }
-                self.first_pts_us = Some(pts_us);
-            }
-            // 时间线就是墙钟本身：不量化、不取整，样本时长等于真实出片间隔。
-            // （试过把 PTS 钉在 1/fps 网格上，结果 26fps 的采集被记成每帧 33ms，
-            //  媒体时间比墙钟慢 20%，播放端缓冲一直见底 —— 顿得更厉害。）
-            let pts = pts_us.max(self.last_pts_us + 1);
-            let t_out = Instant::now();
-            self.stage_enc_pack += t_out.elapsed().as_micros() as u64;
-            if let Some(fragment) = self.muxer.create_fragment(&sample, key_frame, pts) {
-                self.channel.on_frame(self.generation, &fragment, key_frame);
-                self.emitted += 1;
-                self.last_sample = Some(sample);
-                self.last_pts_us = pts;
-                self.last_emit = Instant::now();
-            }
-            Ok(())
-        }
-
-        /// 桌面静止时的补帧：把上一帧重新编码一次。
-        ///
-        /// 不复用上一个码流分片：那是让同一个 frame_num 被解码两遍，容器的
-        /// `tfdt` 虽然能接上，解码器却要处理重复样本，容易出怪问题。重新编一遍
-        /// 才是和正常推流完全一样的东西——内容没变，openh264 会把它编成几十字节。
-        fn repeat_frame(&mut self, pts_us: i64) {
-            if self.last_yuv.is_none() {
-                self.maybe_repeat(pts_us);
-                return;
-            }
-            if self.last_emit.elapsed() < STATIC_REPEAT {
-                return;
-            }
-            let Some(yuv) = self.last_yuv.take() else { return };
-            let t = Instant::now();
-            let result = self.encode(&yuv, pts_us);
-            self.note_encode(t.elapsed());
-            self.last_yuv = Some(yuv);
-            if let Err(error) = result {
-                crate::utils::trace_log::trace(&format!("cast {} 补帧失败：{error}", self.kind_label()));
-            }
-        }
-
-        /// 画面静止、编码器长时间不出帧时重发上一帧，让媒体时间线继续按墙钟前进。
-        fn maybe_repeat(&mut self, pts_us: i64) {
-            if self.last_emit.elapsed() < REPEAT_AFTER {
-                return;
-            }
-            let Some(sample) = self.last_sample.clone() else { return };
-            // 重发帧同样用墙钟时间戳：时间线一秒就是一秒，不会因为重发而走快走慢。
-            let pts = pts_us.max(self.last_pts_us + 1);
-            if let Some(fragment) = self.muxer.create_fragment(&sample, false, pts) {
-                self.channel.on_frame(self.generation, &fragment, false);
-                self.repeats += 1;
-                self.last_pts_us = pts;
-                self.last_emit = Instant::now();
-            }
-        }
-
-        /// 记一帧编码耗时；>80ms 的帧单独计数，并区分是不是关键帧。
-        fn note_encode(&mut self, elapsed: Duration) {
-            let ms = elapsed.as_millis() as u64;
-            self.enc_ms_total += ms;
-            if ms > self.enc_ms_max {
-                self.enc_ms_max = ms;
-            }
-            if ms > 80 {
-                self.slow += 1;
-                if self.last_key {
-                    self.slow_key += 1;
-                }
-            }
-        }
-
-        fn kind_label(&self) -> &'static str {
-            self.kind.label()
-        }
-
-        /// 每 2 秒记一行诊断：循环速率与真实出片速率分开看，
-        /// 循环慢 = 抓屏/缩放慢，循环快但出片少 = 编码器跳帧。
-        fn report(&mut self) {
-            self.ticks += 1;
-            let elapsed = self.report_at.elapsed();
-            if elapsed < Duration::from_secs(2) {
-                return;
-            }
-            let secs = elapsed.as_secs_f64();
-            let _avg = if self.ticks > 0 { self.enc_ms_total / self.ticks } else { 0 };
-            let k = self.ticks.max(1);
-            crate::utils::trace_log::trace(&format!(
-                "cast {} 诊断: 循环 {:.1}fps 出片 {:.1}fps 重发 {} 次 缩放 {:.1}ms 编码器 {:.1}ms 封装分发 {:.1}ms 峰值 {}ms 超慢 {} 帧(其中关键帧 {})",
-                self.kind_label(),
-                self.ticks as f64 / secs,
-                self.emitted as f64 / secs,
-                self.repeats,
-                self.stage_resize as f64 / 1000.0 / k as f64,
-                self.stage_enc as f64 / 1000.0 / k as f64,
-                self.stage_enc_pack as f64 / 1000.0 / k as f64,
-                self.enc_ms_max,
-                self.slow,
-                self.slow_key
-            ));
-            self.stage_resize = 0;
-            self.stage_encode = 0;
-            self.stage_enc = 0;
-            self.stage_enc_pack = 0;
-            self.enc_ms_total = 0;
-            self.enc_ms_max = 0;
-            self.slow = 0;
-            self.slow_key = 0;
-            self.ticks = 0;
-            self.emitted = 0;
-            self.repeats = 0;
-            self.report_at = Instant::now();
-        }
-    }
-
-    // —————————————————————— 屏幕 ——————————————————————
-
-    /// 采集侧给的原始像素通道顺序。xcap 给 RGBA，DXGI 桌面复制给 BGRA，
-    /// 两者都只差一个通道顺序，openh264 两个入口都有，不用在 CPU 上倒腾一遍。
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Pixels {
-        Rgba,
-        Bgra,
-    }
-
-    /// 一帧的完整处理：按需缩放 → 编码 → 出片，并顺带跑重发与诊断。
-    fn emit(
-        pump: &mut Pump<'_>,
-        scaler: &mut BoxScaler,
-        frame_w: u32,
-        frame_h: u32,
-        raw: Vec<u8>,
-        pts_us: i64,
-        pixels: Pixels,
-    ) -> Result<(), String> {
-        let t = Instant::now();
-        if frame_w == scaler.width() && frame_h == scaler.height() {
-            push(pump, pixels, &raw, pts_us)?;
-        } else {
-            scaler.resize(frame_w, frame_h, &raw)?;
-            pump.stage_resize += t.elapsed().as_micros() as u64;
-            let t2 = Instant::now();
-            push(pump, pixels, scaler.buffer(), pts_us)?;
-            pump.stage_encode += t2.elapsed().as_micros() as u64;
-        }
-        pump.maybe_repeat(pts_us);
-        pump.report();
-        Ok(())
-    }
-
-    fn push(pump: &mut Pump<'_>, pixels: Pixels, raw: &[u8], pts_us: i64) -> Result<(), String> {
-        match pixels {
-            Pixels::Rgba => pump.push_rgba(raw, pts_us),
-            Pixels::Bgra => pump.push_bgra(raw, pts_us),
-        }
-    }
-
-    // —————————————————————— 采集/编码流水线 ——————————————————————
-
-    /// 采集线程交给编码线程的一帧。
-    struct Captured {
-        width: u32,
-        height: u32,
-        raw: Vec<u8>,
-        pixels: Pixels,
-    }
-
-    /// 单槽信箱：只保留最新一帧。
-    ///
-    /// 编码跟不上时旧帧被直接覆盖，不排队、不积延迟——宁可少一帧，也不要越拖越晚。
-    /// 采集侧全速抓、编码侧按节拍取，中间就靠这一槽把抖动吃掉。
-    struct Mailbox {
-        slot: std::sync::Mutex<Option<Captured>>,
-    }
-
-    impl Mailbox {
-        fn new() -> Self {
-            Self { slot: std::sync::Mutex::new(None) }
-        }
-
-        fn publish(&self, frame: Captured) {
-            *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame);
-        }
-
-        /// 取走当前最新一帧，不等。空了说明采集侧还没抓到（或抓屏失败）。
-        fn take(&self) -> Option<Captured> {
-            self.slot.lock().unwrap_or_else(|e| e.into_inner()).take()
-        }
-
-        /// 槽里还有没被取走的帧（编码侧落后了）。
-        fn pending(&self) -> bool {
-            self.slot.lock().unwrap_or_else(|e| e.into_inner()).is_some()
-        }
-    }
+    // —————————————————————— 屏幕采集 ——————————————————————
 
     /// 采集线程：不停抓屏，抓到就把信箱里那一槽覆盖掉。
     ///
@@ -507,13 +125,13 @@ mod win {
         stop: &AtomicBool,
     ) -> Result<(), String> {
         use crate::web::cast::dxgi::Grabbed;
+        use std::sync::atomic::Ordering;
 
         let (mut count, mut stat_at) = (0u32, Instant::now());
         let mut reconnect = 0u32;
         while !stop.load(Ordering::Acquire) {
             // 编码侧还没消化上一帧，就不要再做一次 14.7MB 的 GPU→内存拷贝：
-            // 桌面复制给帧比编码快得多（实测空转能到 100+ 帧/秒），不拦一下
-            // 光是 memcpy 就吃掉半个核，反而拖慢编码。
+            // 桌面复制给帧比编码快得多，不拦一下光 memcpy 就吃掉半个核。
             if mail.pending() {
                 std::thread::sleep(Duration::from_millis(2));
                 continue;
@@ -547,11 +165,9 @@ mod win {
     }
 
     /// 回退路径：xcap 逐帧抓屏。每帧都要新建一次 WGC 会话，实测 30~40ms/帧。
-    ///
-    /// 不用 xcap 的 WGC 流式采集：那个接口只在「画面真的变了」时才出帧，
-    /// 桌面静止时会彻底断流，而断流又会让网页播放器停住、屏幕更不变——
-    /// 自我锁死。逐帧抓屏每次都返回当前桌面，帧率与画面内容无关。
     fn xcap_loop(index: usize, mail: Arc<Mailbox>, stop: Arc<AtomicBool>) -> Result<(), String> {
+        use std::sync::atomic::Ordering;
+
         // `Monitor` 里有裸指针，不是 Send：只能在本线程内部自己枚举一份。
         let monitor = xcap::Monitor::all()
             .map_err(|error| format!("枚举显示器失败：{error}"))?
@@ -568,7 +184,6 @@ mod win {
                 }
                 Err(_) => {
                     failures += 1;
-                    // 连续抓屏失败（锁屏、UAC 安全桌面、显示器重建）时别空转烧 CPU。
                     std::thread::sleep(Duration::from_millis(5));
                 }
             }
@@ -595,8 +210,8 @@ mod win {
             .ok_or_else(|| "没有可用显示器".to_owned())?;
         let (source_w, source_h) = (monitor.width().map_err(|e| e.to_string())?, monitor.height().map_err(|e| e.to_string())?);
         drop(monitor);
-        let (width, height) = target_size(source_w, source_h);
-        let fps = SCREEN_FPS;
+        let (width, height) = pipeline::target_size(source_w, source_h);
+        let fps = pipeline::SCREEN_FPS;
         let mut pump = Pump::new(Kind::Screen, width, height, 0, fps, channel, generation)?;
         let mut scaler = BoxScaler::new(width, height);
         crate::utils::trace_log::trace(&format!(
@@ -616,42 +231,7 @@ mod win {
             })
         };
 
-        let started = Instant::now();
-        let interval = Duration::from_micros(1_000_000 / fps as u64);
-        let mut last_emit_at: Option<Instant> = None;
-        let result = (|| -> Result<(), String> {
-            loop {
-                if stop.load(Ordering::Acquire) {
-                    return Ok(());
-                }
-                // 有画面就出，但不快于 30fps：
-                // 采集比 30fps 快 → 多余帧在信箱里被覆盖，出片稳定在 30；
-                // 采集比 30fps 慢（抓屏一帧就要 30~40ms）→ 来一帧出一帧，
-                // 不会为了对齐节拍把两帧并成一帧、平白无故多出一个 66ms 的缝。
-                match mail.take() {
-                    Some(frame) => {
-                        if let Some(at) = last_emit_at {
-                            let wait = interval.saturating_sub(at.elapsed());
-                            if !wait.is_zero() {
-                                std::thread::sleep(wait);
-                            }
-                        }
-                        last_emit_at = Some(Instant::now());
-                        // 时间戳用输出侧墙钟，不用采集时间戳：采集那一刻到现在还隔着
-                        // 覆盖、缩放、编码，播放端要的是「现在播出这一帧」的节奏。
-                        let pts_us = started.elapsed().as_micros() as i64;
-                        emit(&mut pump, &mut scaler, frame.width, frame.height, frame.raw, pts_us, frame.pixels)?;
-                    }
-                    // 这一拍采集侧没给新画面（启动瞬间 / 抓屏失败 / 桌面静止）：
-                    // 2ms 后再看一次，别空转；同时把时间线撑住。
-                    None => {
-                        std::thread::sleep(Duration::from_millis(2));
-                        pump.repeat_frame(started.elapsed().as_micros() as i64);
-                    }
-                }
-            }
-        })();
-
+        let result = pipeline::screen_loop(&mut pump, &mut scaler, &mail, stop, fps);
         let _ = capture.join();
         result
     }
@@ -714,7 +294,6 @@ mod win {
     }
 
     fn camera(front: bool, channel: &Arc<Channel>, generation: u64, stop: &Arc<AtomicBool>) -> Result<(), String> {
-        use image::imageops::FilterType;
         use nokhwa::pixel_format::RgbFormat;
         use nokhwa::utils::ApiBackend;
         use nokhwa::query;
@@ -747,67 +326,10 @@ mod win {
         let Some(mut camera) = camera else {
             return Err(if failure.is_empty() { "没有可用摄像头".to_owned() } else { format!("打开摄像头 {failure}") });
         };
-
-        let started = Instant::now();
-        let mut pump: Option<Pump<'_>> = None;
-        let mut pump_size = (0u32, 0u32);
-        while !stop.load(Ordering::Acquire) {
-            let buffer = camera.frame().map_err(|error| format!("读取摄像头帧失败：{error}"))?;
-            let rgb = buffer.decode_image::<RgbFormat>().map_err(|error| format!("解码摄像头帧失败：{error}"))?;
-            let (source_w, source_h) = rgb.dimensions();
-            let (width, height) = target_size(source_w, source_h);
-            if pump.is_none() || pump_size != (width, height) {
-                // 网页端按 rotate 转正；PC 摄像头输出的已经是正向画面。
-                // 分辨率中途变了（切设备/驱动重新协商）就重建编码器：编码器按像素尺寸初始化，
-                // 拿旧尺寸吃新缓冲会直接越界。重建会让 muxer 重发 init，网页端按新 session 重连。
-                pump = Some(Pump::new(Kind::Camera, width, height, 0, 20, channel, generation)?);
-                pump_size = (width, height);
-            }
-            let pts_us = started.elapsed().as_micros() as i64;
-            // 尺寸本来就等于编码尺寸时直接吃原缓冲：1080p 摄像头上再白白拷一遍
-            // 全图（3MB）纯属浪费，`image::resize` 的标量实现一帧要十几毫秒。
-            let scaled;
-            let pixels = if (source_w, source_h) == (width, height) {
-                rgb.as_raw()
-            } else {
-                scaled = image::imageops::resize(&rgb, width, height, FilterType::Triangle);
-                scaled.as_raw()
-            };
-            if let Some(pump) = pump.as_mut() {
-                pump.push_rgb(pixels, pts_us)?;
-                pump.maybe_repeat(pts_us);
-                pump.report();
-            }
-        }
-        Ok(())
+        pipeline::camera_loop(&mut camera, channel, generation, stop)
     }
 
-    // —————————————————————— 验收用测试图 ——————————————————————
-
-    /// `LANSHARE_CAST_TEST=1` 时不碰真实屏幕/摄像头，用一张纯色测试图推流，
-    /// 用来在没有显示设备或摄像头的环境里验证线协议（验收清单前 7 项）。
-    fn test_pattern(channel: &Arc<Channel>, generation: u64, stop: &Arc<AtomicBool>) -> Result<(), String> {
-        let (width, height) = (640u32, 360u32);
-        let mut pump = Pump::new(Kind::Screen, width, height, 0, 30, channel, generation)?;
-        let mut rgba = vec![0u8; (width * height * 4) as usize];
-        let started = Instant::now();
-        let frame_time = Duration::from_micros(1_000_000 / 30);
-        while !stop.load(Ordering::Acquire) {
-            let pts_us = started.elapsed().as_micros() as i64;
-            let phase = ((pts_us / 500_000) % 3) as u8;
-            for pixel in rgba.chunks_exact_mut(4) {
-                pixel[0] = 40 + phase * 60;
-                pixel[1] = 80;
-                pixel[2] = 160 - phase * 40;
-                pixel[3] = 255;
-            }
-            pump.push_rgba(&rgba, pts_us)?;
-            pump.maybe_repeat(pts_us);
-            pump.report();
-            std::thread::sleep(frame_time);
-        }
-        Ok(())
-    }
+    // —————————————————————— 诊断基准（手动 --ignored 跑） ——————————————————————
 
     /// 基准：用真实屏幕帧测 720p 编码耗时（抓 40 帧，逐帧编码，只计编码）。
     /// `cargo test --release --lib -- --ignored bench_real_frames --nocapture`
@@ -823,7 +345,7 @@ mod win {
         };
         let (w, h) = (1280u32, 720u32);
         let config = EncoderConfig::new()
-            .bitrate(BitRate::from_bps(bitrate(w, h, 30)))
+            .bitrate(BitRate::from_bps(pipeline::bitrate(w, h, 30)))
             .max_frame_rate(FrameRate::from_hz(30.0))
             .intra_frame_period(IntraFramePeriod::from_num_frames(30))
             .skip_frames(true)
@@ -833,7 +355,7 @@ mod win {
         let mut encoder = Encoder::with_api_config(OpenH264API::from_source(), config).unwrap();
         let mut scaler = BoxScaler::new(w, h);
         let (mut enc_us, mut conv_us, mut mux_us, mut n) = (0u128, 0u128, 0u128, 0u32);
-        let mut muxer = crate::web::cast::fmp4::H264Mp4Muxer::new(w as u16, h as u16, 30);
+        let mut muxer = H264Mp4Muxer::new(w as u16, h as u16, 30);
         let mut pts = 0i64;
         for _ in 0..40 {
             let Ok(frame) = monitor.capture_image() else { continue };
@@ -890,7 +412,6 @@ mod win {
                 let y = (i as u32) / sw;
                 px.copy_from_slice(&[(x % 251) as u8, (y % 241) as u8, ((x ^ y) % 255) as u8, 255]);
             }
-            // 预热一次，把权重表和中间缓冲建好（真实运行时只发生一次）
             scaler.resize(sw, sh, &raw).unwrap();
             let frames = 60;
             let t = Instant::now();
@@ -912,7 +433,7 @@ mod win {
     fn bench_encoder_720p() {
         let (w, h) = (1280usize, 720usize);
         let config = EncoderConfig::new()
-            .bitrate(BitRate::from_bps(bitrate(w as u32, h as u32, 30)))
+            .bitrate(BitRate::from_bps(pipeline::bitrate(w as u32, h as u32, 30)))
             .max_frame_rate(FrameRate::from_hz(30.0))
             .intra_frame_period(IntraFramePeriod::from_num_frames(30))
             .skip_frames(true)
@@ -924,7 +445,6 @@ mod win {
         let mut total = 0u128;
         let frames = 60;
         for frame in 0..frames {
-            // 造一块移动的方块 + 渐变底色，模拟真实屏幕变化量
             let cx = (frame * 7) % (w - 200);
             for y in 0..h {
                 for x in 0..w {
@@ -953,10 +473,6 @@ mod win {
         use super::*;
 
         /// 诊断用：把这台机器上每个摄像头「媒体基础层真实支持的格式」打出来。
-        ///
-        /// nokhwa 只把 NV12 / RGB24 / YUY2 / MJPEG 映射成自己能解码的格式，虚拟摄像头
-        /// （DroidCam、OBS 虚拟相机）经常只给 I420，`compatible_format_list` 就是空的，
-        /// 首启只会得到一句「Failed to fulfill requested format」。手动跑：
         /// `cargo test --lib -- --ignored list_camera_formats --nocapture`
         #[test]
         #[ignore]
@@ -1013,8 +529,7 @@ mod win {
             }
         }
 
-        /// 诊断用：按标题抓本程序的窗口一张 PNG。用 WGC 抓窗口，被别的窗口盖住也照样出
-        /// 窗口自己的画面，所以不必先把窗口调到前台。
+        /// 诊断用：按标题抓本程序的窗口一张 PNG。
         /// `cargo test --lib -- --ignored capture_app_window_png --nocapture`
         #[test]
         #[ignore]
@@ -1041,10 +556,6 @@ mod win {
         }
 
         /// 诊断用：直接问 Media Foundation 每台摄像头报的 native media type 是什么。
-        ///
-        /// 上面的 `list_camera_formats` 只能看到「nokhwa 认得的那几个」，全被过滤掉时
-        /// 就什么也看不到。这一条拿的是原始 GUID 和帧率分数：`MFVideoFormat_I420` 之类的
-        /// 平面 YUV 格式 nokhwa 映射不了，帧率分母不是 1（29.97）也会被它丢掉。
         #[test]
         #[ignore]
         fn probe_mf_native_types() {
@@ -1130,27 +641,791 @@ mod win {
                 }
             }
         }
+    }
+}
 
-        /// 真的跑一遍 openh264：编码 → 抽 SPS/PPS → 生成 init → 产出 fMP4 分片。
-        /// 这条通过了，网页端的 MSE 才有东西可 append。
-        #[test]
-        fn real_encoder_feeds_the_fmp4_muxer() {
-            let channel = crate::web::cast::manager::for_test(Kind::Screen);
-            let mut pump = Pump::new(Kind::Screen, 64, 64, 0, 30, &channel, 0).unwrap();
-            let mut rgba = vec![0u8; 64 * 64 * 4];
-            for (index, pixel) in rgba.chunks_exact_mut(4).enumerate() {
-                pixel[0] = (index % 255) as u8;
-                pixel[1] = 90;
-                pixel[2] = 160;
-                pixel[3] = 255;
+// ———————————————————————————— Linux ————————————————————————————
+
+#[cfg(target_os = "linux")]
+mod lin {
+    use std::collections::HashMap;
+    use std::io::{BufRead, BufReader, Read};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::web::cast::pipeline::{Captured, Mailbox, Pixels, Pump};
+    use crate::web::cast::scale::BoxScaler;
+    use zbus::blocking::{Connection, Proxy};
+    use zbus::zvariant::{OwnedObjectPath, Value};
+
+    /// 屏幕采集的两种模式：mutter 私有接口（主路径）或 xcap 逐帧抓屏（X11 兜底）。
+    enum ScreenMode {
+        Mutter { node: u32, connection: Connection },
+        Xcap,
+    }
+
+    pub(super) fn capture(
+        kind: Kind,
+        front: bool,
+        channel: &Arc<Channel>,
+        generation: u64,
+        stop: &Arc<AtomicBool>,
+        engine: &Arc<Engine>,
+    ) -> Result<(), String> {
+        let _ = engine;
+        crate::utils::trace_log::trace(&format!("cast start kind={} front={front}", kind.label()));
+        if std::env::var_os("LANSHARE_CAST_TEST").is_some() {
+            return pipeline::test_pattern(channel, generation, stop);
+        }
+        match kind {
+            Kind::Screen => screen(channel, generation, stop),
+            Kind::Camera => camera(front, channel, generation, stop),
+        }
+    }
+
+    // —————————————————————— 分辨率与显示器探测 ——————————————————————
+
+    fn parse_mode(text: &str) -> Option<(u32, u32)> {
+        // DRM `modes` 与 xrandr 都可能出现 "2560x1440"。取第一段 WxH。
+        for token in text.split(|c: char| !(c.is_ascii_digit() || c == 'x' || c == 'X')) {
+            if token.is_empty() || !(token.contains('x') || token.contains('X')) {
+                continue;
             }
-            for frame in 0..8 {
-                pump.push_rgba(&rgba, frame * 33_333).unwrap();
+            let mut it = token.split(|c: char| c == 'x' || c == 'X');
+            let w = it.next()?.parse::<u32>().ok()?;
+            let h = it.next()?.parse::<u32>().ok()?;
+            if w >= 320 && h >= 240 {
+                return Some((w, h));
             }
-            assert!(pump.muxer.is_ready(), "没从码流里抽到 SPS/PPS");
-            let init = pump.muxer.init_segment().unwrap();
-            assert!(init.len() > 100 && init.windows(4).any(|w| w == b"avcC"));
-            assert!(pump.last_sample.is_some(), "没有产出可播放的 H.264 分片");
+        }
+        None
+    }
+
+    /// 从 sysfs DRM 找已连接显示器里面积最大的一块：返回 (connector, w, h)。
+    ///
+    /// Wayland 下没有 X11 那种「问服务器」的口径，sysfs 是谁都能读的真相机。
+    fn drm_monitor() -> Option<(String, u32, u32)> {
+        let dir = std::fs::read_dir("/sys/class/drm").ok()?;
+        let mut best: Option<(String, u32, u32)> = None;
+        for entry in dir.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // 只看 cardN-CONNECTOR，跳过 renderD* / version。
+            let (_, connector) = match name.split_once('-') {
+                Some(pair) => pair,
+                None => continue,
+            };
+            let status = std::fs::read_to_string(entry.path().join("status")).unwrap_or_default();
+            if status.trim() != "connected" {
+                continue;
+            }
+            let modes = std::fs::read_to_string(entry.path().join("modes")).unwrap_or_default();
+            let (w, h) = match parse_mode(modes.lines().next().unwrap_or("")) {
+                Some(size) => size,
+                None => continue,
+            };
+            if best.as_ref().map_or(true, |(_, bw, bh)| w as u64 * h as u64 > *bw as u64 * *bh as u64) {
+                best = Some((connector.to_owned(), w, h));
+            }
+        }
+        best
+    }
+
+    /// sysfs 读不到时（虚拟机 / 虚拟显示器）退回 `xrandr --current`。
+    fn xrandr_monitor() -> Option<(String, u32, u32)> {
+        let output = Command::new("xrandr").arg("--current").output().ok()?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        for line in text.lines() {
+            let mut parts = line.split_whitespace();
+            let connector = match parts.next() {
+                Some(name) => name,
+                None => continue,
+            };
+            if parts.next() != Some("connected") {
+                continue;
+            }
+            // 常见形态：  Meta-0 connected primary 2560x1440+0+0 ...
+            let rest: Vec<&str> = parts.filter(|s| *s != "primary").collect();
+            let (w, h) = match rest.first().and_then(|token| parse_mode(token.split('+').next().unwrap_or(token))) {
+                Some(size) => size,
+                None => continue,
+            };
+            return Some((connector.to_owned(), w, h));
+        }
+        None
+    }
+
+    /// 探测结果：(connector, 宽, 高)。connector 为空表示退回 RecordVirtual。
+    fn detect_monitor() -> (String, u32, u32) {
+        if let Some(found) = drm_monitor().or_else(xrandr_monitor) {
+            crate::utils::trace_log::trace(&format!(
+                "cast screen 显示器: {} {}x{}",
+                if found.0.is_empty() { "虚拟" } else { &found.0 },
+                found.1,
+                found.2
+            ));
+            return found;
+        }
+        crate::utils::trace_log::trace("cast screen 显示器: 探测不到，按 1920x1080 虚拟屏采集");
+        (String::new(), 1920, 1080)
+    }
+
+    // —————————————————————— mutter ScreenCast ——————————————————————
+
+    /// 建立 mutter ScreenCast 会话，返回 (PipeWire node id, 必须一直持有的 D-Bus connection)。
+    ///
+    /// connection 一断，mutter 立刻销毁 session、node 跟着消失——所以调用方要把
+    /// 它一直持有到采集结束。GNOME 版本对不上、信号迟迟不来时，用 6 秒 watchdog
+    /// 关掉「订阅信号那份 connection 的克隆」让阻塞迭代返回 None，不把线程挂死。
+    ///
+    /// 实测（GNOME 46）：PipeWireStreamAdded 是定向发给「建会话那条连接」的，
+    /// 另开一条 connection 订阅收不到，必须用 `conn.clone()` 在原连接上加匹配规则。
+    fn screen_cast_node(connector: &str) -> Result<(u32, Connection), String> {
+        const DEST: &str = "org.gnome.Mutter.ScreenCast";
+        const ROOT: &str = "/org/gnome/Mutter/ScreenCast";
+
+        let conn = Connection::session().map_err(|error| format!("连接会话 D-Bus 失败：{error}"))?;
+        let root = Proxy::new(&conn, DEST, ROOT, DEST).map_err(|error| format!("连 ScreenCast 接口失败：{error}"))?;
+
+        // CreateSession(a{sv}) → /org/.../Session/uN。空字典的签名要对：用 &str 键 + Value。
+        // 每次调用现造一份空字典——HashMap 不是 Copy，复用同一个变量会被 move 掉。
+        let empty = || HashMap::<&str, Value>::new();
+        let session_path: OwnedObjectPath = root
+            .call("CreateSession", &(empty(),))
+            .map_err(|error| format!("CreateSession 失败（mutter 版本过低？）：{error}"))?;
+        let session = Proxy::new(&conn, DEST, session_path.as_str(), "org.gnome.Mutter.ScreenCast.Session")
+            .map_err(|error| format!("建 Session 代理失败：{error}"))?;
+
+        // RecordMonitor（单块显示器）优先；拿不到 connector 或旧版 mutter 没有该私有方法时
+        // 退回 RecordVirtual("monitor")——它录整块虚拟屏，多显示器环境会合成一张。
+        let stream_path: OwnedObjectPath = if connector.is_empty() {
+            session
+                .call("RecordVirtual", &("monitor", empty()))
+                .map_err(|error| format!("RecordVirtual 失败：{error}"))?
+        } else {
+            match session.call("RecordMonitor", &(connector, empty())) {
+                Ok(path) => path,
+                Err(error) => {
+                    crate::utils::trace_log::trace(&format!("cast screen RecordMonitor({connector}) 失败（{error}），退回 RecordVirtual"));
+                    session
+                        .call("RecordVirtual", &("monitor", empty()))
+                        .map_err(|error| format!("RecordVirtual 失败：{error}"))?
+                }
+            }
+        };
+
+        // 必须先订阅信号再 Start，否则会漏掉 PipeWireStreamAdded。
+        // 用同一份 connection 的克隆：mutter 把信号定向发给建会话的那条连接，
+        // 另开一条 connection 是收不到的。watchdog 关掉这个克隆即可打断阻塞迭代。
+        let watcher = conn.clone();
+        let stream = Proxy::new(
+            &watcher,
+            DEST,
+            stream_path.as_str(),
+            "org.gnome.Mutter.ScreenCast.Stream",
+        )
+        .map_err(|error| format!("建 Stream 代理失败：{error}"))?;
+        let mut signals = stream
+            .receive_signal("PipeWireStreamAdded")
+            .map_err(|error| format!("订阅 PipeWireStreamAdded 失败：{error}"))?;
+
+        session.call_method("Start", &()).map_err(|error| format!("Start 失败：{error}"))?;
+
+        // watchdog：6 秒后若信号还没来，关掉 watcher 的克隆，让 next() 返回 None。
+        let watchdog_conn = watcher.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let watchdog_flag = Arc::clone(&cancelled);
+        std::thread::spawn(move || {
+            for _ in 0..60 {
+                if watchdog_flag.load(Ordering::Acquire) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let _ = watchdog_conn.close();
+        });
+
+        let node = match signals.next() {
+            Some(message) => {
+                let body = message.body();
+                let (node,): (u32,) = body.deserialize().map_err(|error| format!("解析 node id 失败：{error}"))?;
+                node
+            }
+            None => return Err("等待 PipeWireStreamAdded 超时（6 秒）：mutter 版本可能不支持该接口".to_owned()),
+        };
+        cancelled.store(true, Ordering::Release);
+        crate::utils::trace_log::trace(&format!("cast screen 采集模式: mutter ScreenCast + PipeWire node={node}"));
+        Ok((node, conn))
+    }
+
+    // —————————————————————— 屏幕采集循环 ——————————————————————
+
+    fn screen(channel: &Arc<Channel>, generation: u64, stop: &Arc<AtomicBool>) -> Result<(), String> {
+        let (connector, source_w, source_h) = detect_monitor();
+        let (width, height) = pipeline::target_size(source_w, source_h);
+        let fps = pipeline::SCREEN_FPS;
+
+        // 主路径不通就退回 xcap（只在真·X11 会话里有意义；Wayland 下会看到 Xwayland 根窗口）。
+        let mode = match screen_cast_node(&connector) {
+            Ok((node, connection)) => ScreenMode::Mutter { node, connection },
+            Err(error) => {
+                crate::utils::trace_log::trace(&format!("cast screen mutter ScreenCast 不可用（{error}），退回 xcap"));
+                ScreenMode::Xcap
+            }
+        };
+
+        let mut pump = Pump::new(Kind::Screen, width, height, 0, fps, channel, generation)?;
+        // gst 已把画面缩到编码尺寸并补好黑边，BoxScaler 在 Linux 上是直通。
+        let mut scaler = BoxScaler::new(width, height);
+        crate::utils::trace_log::trace(&format!(
+            "cast screen 尺寸: 显示器 {source_w}x{source_h} -> 编码 {width}x{height} @{fps}fps"
+        ));
+
+        let mail = Arc::new(Mailbox::new());
+        let (capture, mut gst): (std::thread::JoinHandle<Result<(), String>>, Option<Child>) = match mode {
+            ScreenMode::Mutter { node, connection } => {
+                let mut child = spawn_gst(node, width, height, fps)?;
+                let stdout = child.stdout.take().ok_or_else(|| "gst stdout 没打开".to_owned())?;
+                let stderr = child.stderr.take();
+                if let Some(stderr) = stderr {
+                    std::thread::spawn(move || {
+                        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                            crate::utils::trace_log::trace(&format!("gst: {line}"));
+                        }
+                    });
+                }
+                let mail = Arc::clone(&mail);
+                let stop = Arc::clone(stop);
+                let reader = std::thread::spawn(move || {
+                    let result = raw_frame_loop(stdout, &mail, &stop, None, None, width, height, "screen", "PipeWire");
+                    // connection 必须活到读取线程结束；放在这里持有，退出作用域即断连。
+                    drop(connection);
+                    result
+                });
+                (reader, Some(child))
+            }
+            ScreenMode::Xcap => {
+                let mail = Arc::clone(&mail);
+                let stop = Arc::clone(stop);
+                let reader = std::thread::spawn(move || xcap_loop(&mail, &stop));
+                (reader, None)
+            }
+        };
+
+        let result = pipeline::screen_loop(&mut pump, &mut scaler, &mail, stop, fps);
+        // 先杀 gst 再 join：read_exact 可能正卡在等下一帧，杀掉子进程关掉管道让它立刻返回。
+        // 正常停帧时 stop 已经置位，pipewire_loop 会把这次 EOF 当成干净收工。
+        if let Some(child) = gst.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let captured = capture.join().unwrap_or_else(|_| Err("采集线程异常退出".to_owned()));
+        crate::utils::trace_log::trace(&format!("cast screen 收工: 编码侧 {result:?} 采集侧 {captured:?}"));
+        result.and(captured)
+    }
+
+    /// 起 gst-launch 子进程：PipeWire node → BGRA 裸帧写到 stdout。
+    ///
+    /// videoscale 直接给出编码尺寸（add-borders=true，宽高比不符时补黑边不拉伸），
+    /// queue 限 2 帧 + leaky=downstream 防止积压，videorate 稳住帧率。
+    fn spawn_gst(node: u32, width: u32, height: u32, fps: u32) -> Result<Child, String> {
+        let caps = format!("video/x-raw,format=BGRA,width={width},height={height},framerate={fps}/1");
+        Command::new("gst-launch-1.0")
+            .arg("-q")
+            .arg("pipewiresrc")
+            .arg(format!("path={node}"))
+            .arg("!")
+            .arg("queue")
+            .arg("max-size-buffers=2")
+            .arg("leaky=downstream")
+            .arg("!")
+            .arg("videoconvert")
+            .arg("!")
+            .arg("videoscale")
+            .arg("add-borders=true")
+            .arg("!")
+            .arg("videorate")
+            .arg("!")
+            .arg(caps)
+            .arg("!")
+            .arg("fdsink")
+            .arg("fd=1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| format!("启动 gst-launch-1.0 失败（装 gstreamer1.0-tools / plugins-* 没？）：{error}"))
+    }
+
+    /// X11 兜底：xcap 逐帧抓屏。Monitor 里有裸指针不是 Send，只能在线程内枚举。
+    fn xcap_loop(mail: &Mailbox, stop: &Arc<AtomicBool>) -> Result<(), String> {
+        let monitor = xcap::Monitor::all()
+            .map_err(|error| format!("枚举显示器失败：{error}"))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| "没有可用显示器".to_owned())?;
+        let (mut count, mut stat_at) = (0u32, Instant::now());
+        while !stop.load(Ordering::Acquire) {
+            match monitor.capture_image() {
+                Ok(frame) => {
+                    let (width, height) = (frame.width(), frame.height());
+                    mail.publish(Captured { width, height, raw: frame.into_raw(), pixels: Pixels::Rgba });
+                    count += 1;
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+            if stat_at.elapsed() >= Duration::from_secs(2) {
+                let secs = stat_at.elapsed().as_secs_f64();
+                crate::utils::trace_log::trace(&format!("cast screen 采集侧: {:.1} 帧/秒 X11 逐帧抓屏（xcap）", count as f64 / secs));
+                count = 0;
+                stat_at = Instant::now();
+            }
+        }
+        Ok(())
+    }
+
+    // —————————————————————— 相机（V4L2 + gst） ——————————————————————
+    //
+    // 为什么 Linux 上不用 nokhwa：它的 V4L2 后端（`V4LCaptureDevice::new`）会自己
+    // 重建一份格式表——只收 fourcc 认得出的、离散帧间隔只收 `numerator == 1` 的、
+    // `enum_frameintervals` 一报错就当空（`unwrap_or_default`）。Droidcam /
+    // v4l2loopback 这类虚拟摄像头恰恰不实现帧间隔枚举，于是格式表**整张为空**，
+    // `fulfill` 对每一种请求都返回 None（连 `RequestedFormatType::None` 都过不去），
+    // 报 "Could not get device property CameraFormat: Failed to Fufill"。
+    // 换协商策略救不回来，所以这里直接 V4L2 + gst：v4l2src 取流、jpegdec 解 MJPEG、
+    // videoconvert 转 BGRA，裸帧从 stdout 出来，交给与屏幕共用的编码循环。
+
+    /// 相机帧率（与 Windows 一致）。
+    const CAMERA_FPS: u32 = 20;
+
+    /// 一台 /dev/video* 节点。`capture` 为假表示它现在取不到流（metadata 节点，
+    /// 或 loopback 的写端还没连上）。
+    struct CameraNode {
+        index: u32,
+        name: String,
+        capture: bool,
+    }
+
+    /// fourcc → gst 的 raw 格式名（videoconvert 认这些名字）。
+    fn gst_raw_format(fourcc: &str) -> Option<&'static str> {
+        Some(match fourcc {
+            "YUYV" | "YUY2" => "YUY2",
+            "UYVY" => "UYVY",
+            "NV12" | "NM12" => "NV12",
+            "NV21" => "NV21",
+            "YU12" | "I420" => "I420",
+            "YV12" => "YV12",
+            "RGB3" => "RGB",
+            "BGR3" => "BGR",
+            "RGB4" => "RGBA",
+            "BGR4" => "BGRA",
+            "GREY" | "Y800" => "GRAY8",
+            _ => return None,
+        })
+    }
+
+    fn is_mjpeg(fourcc: &str) -> bool {
+        matches!(fourcc, "MJPG" | "JPEG")
+    }
+
+    /// 这条 fourcc 能不能走通 gst：MJPEG 走 jpegdec，其余走 videoconvert。
+    fn decodable(fourcc: &str) -> bool {
+        is_mjpeg(fourcc) || gst_raw_format(fourcc).is_some()
+    }
+
+    /// 枚举 /dev/video* 并标出哪些**当前**能取流。
+    ///
+    /// 两类别混在一起看：UVC 会额外暴露 metadata 节点（没有 VIDIOC_G_FMT，一问就错），
+    /// v4l2loopback 在 `exclusive_caps=1` 且写端（Droidcam 客户端）没连上时只报
+    /// 「输出」能力——这两种都不能用，但名字要留着，好在错误里说清楚是哪种情况。
+    fn camera_nodes() -> Vec<CameraNode> {
+        use v4l::capability::Flags;
+        use v4l::video::Capture;
+
+        let mut out = Vec::new();
+        for node in v4l::context::enum_devices() {
+            let index = node.index() as u32;
+            let Ok(device) = v4l::Device::new(index as usize) else { continue };
+            let readable = device.format().is_ok();
+            let capture = match device.query_caps() {
+                Ok(caps) => caps.capabilities.contains(Flags::VIDEO_CAPTURE),
+                // 老驱动不报 caps 就当它能采，交给下面读格式去证伪。
+                Err(_) => readable,
+            };
+            if !readable && !capture {
+                continue;
+            }
+            out.push(CameraNode {
+                index,
+                name: node.name().unwrap_or_else(|| format!("/dev/video{index}")),
+                capture: readable && capture,
+            });
+        }
+        out.sort_by_key(|node| node.index);
+        out
+    }
+
+    /// 把设备推到它支持的**最大分辨率**。枚举时完全不看帧间隔——虚拟摄像头
+    /// 常常不实现 VIDIOC_ENUM_FRAMEINTERVALS，一看就整张表为空。
+    /// 虚拟摄像头的格式由写端（Droidcam 那侧）定死，S_FMT 会被忽略或拒绝，
+    /// 所以这里失败也无所谓：调用方随后会重读真正生效的格式。
+    fn prefer_largest(device: &v4l::Device) {
+        use v4l::video::Capture;
+
+        let Ok(formats) = device.enum_formats() else { return };
+        let mut best: Option<(u32, u32, v4l::FourCC)> = None;
+        for description in formats {
+            if !decodable(description.fourcc.str().unwrap_or("")) {
+                continue;
+            }
+            let Ok(sizes) = device.enum_framesizes(description.fourcc) else { continue };
+            for size in sizes {
+                let (width, height) = match size.size {
+                    v4l::framesize::FrameSizeEnum::Discrete(d) => (d.width, d.height),
+                    v4l::framesize::FrameSizeEnum::Stepwise(s) => (s.max_width, s.max_height),
+                };
+                if best.map_or(true, |(bw, bh, _)| width * height > bw * bh) {
+                    best = Some((width, height, description.fourcc));
+                }
+            }
+        }
+        if let Some((width, height, fourcc)) = best {
+            let _ = device.set_format(&v4l::Format::new(width, height, fourcc));
+        }
+    }
+
+    /// 读设备**现在**到底在输出哪套格式。S_FMT 之后必须重读：驱动可能拒绝或调整
+    /// 请求（虚拟摄像头一律按写端来），gst 的输入 caps 要照读回来的这套钉。
+    fn read_format(device: &v4l::Device) -> Option<(u32, u32, String)> {
+        use v4l::video::Capture;
+
+        let format = device.format().ok()?;
+        // 四cc 不足四位时后面补空格（"Y8  "），必须去掉再查表。
+        let fourcc = format.fourcc.str().unwrap_or("").trim_end().to_owned();
+        Some((format.width, format.height, fourcc))
+    }
+
+    fn camera(front: bool, channel: &Arc<Channel>, generation: u64, stop: &Arc<AtomicBool>) -> Result<(), String> {
+        let all = camera_nodes();
+        if all.is_empty() {
+            return Err("没有可用摄像头（没找到 /dev/video*）".to_owned());
+        }
+        // 只留下现在真能取流的节点。剩下那些仍然写进报错里：loopback 的写端
+        // （Droidcam 客户端）没连上时它只报输出能力，用户需要知道是这种情况，
+        // 而不是一句「没有摄像头」。
+        let nodes: Vec<&CameraNode> = all.iter().filter(|node| node.capture).collect();
+        if nodes.is_empty() {
+            let names = all
+                .iter()
+                .map(|node| format!("/dev/video{}（{}）", node.index, node.name))
+                .collect::<Vec<_>>()
+                .join("、");
+            return Err(format!(
+                "找到 {names}，但它当前不能取流——虚拟摄像头的写入端（Droidcam 客户端）连上了吗？"
+            ));
+        }
+        // PC 没有前后置：`front=false` 取第一台，`front=true` 取下一台；
+        // 只有一台时「切换摄像头」就是重建同一个会话。
+        let preferred = usize::from(front) % nodes.len();
+        let mut failures = Vec::new();
+        for offset in 0..nodes.len() {
+            let node = nodes[(preferred + offset) % nodes.len()];
+            match stream_camera(node, channel, generation, stop) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    failures.push(format!("{}：{error}", node.name));
+                    // 会话已经被这次失败中止（stop 置位）就别再换设备，把原因带出去。
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+            }
+            // 用户点了「停止 / 关闭相机」，不必再试下一台。
+            if stop.load(Ordering::Acquire) {
+                return Ok(());
+            }
+        }
+        Err(failures.join("；"))
+    }
+
+    /// 起一路相机会话。返回时这一路已经收工（正常停止或失败）。
+    fn stream_camera(
+        node: &CameraNode,
+        channel: &Arc<Channel>,
+        generation: u64,
+        stop: &Arc<AtomicBool>,
+    ) -> Result<(), String> {
+        // 先设到最大分辨率再读回：真实摄像头吃 S_FMT，虚拟摄像头会忽略它、
+        // 读回来的就是写端那套。两种情况后面都按读回值走。
+        let (source_w, source_h, fourcc) = {
+            let device = v4l::Device::new(node.index as usize)
+                .map_err(|error| format!("/dev/video{} 打开失败：{error}", node.index))?;
+            prefer_largest(&device);
+            read_format(&device).ok_or_else(|| "读不到设备格式（VIDIOC_G_FMT 失败）".to_owned())?
+        };
+        if !decodable(&fourcc) {
+            return Err(format!(
+                "设备输出 {fourcc} {source_w}x{source_h}，这条路解不了（支持 MJPG / YUYV / NV12 / I420 / YV12 / RGB / BGR / GRAY8）"
+            ));
+        }
+        let (width, height) = pipeline::target_size(source_w, source_h);
+        crate::utils::trace_log::trace(&format!(
+            "camera {} 格式 {fourcc} {source_w}x{source_h} -> 编码 {width}x{height} @{CAMERA_FPS}fps",
+            node.name
+        ));
+
+        // 输入 caps 尽量钉死（读回来的那套最准），但驱动不一定认 gst 的格式名，
+        // 所以留退路：一级钉死 caps、二级让 v4l2src 自己协商、MJPEG 再多试一次
+        // 「不钉 caps 但硬塞 jpegdec」。哪一级出画面就用哪一级。
+        let log = Arc::new(std::sync::Mutex::new(String::new()));
+        let attempts: &[(bool, bool)] = if is_mjpeg(&fourcc) {
+            &[(true, true), (false, true), (false, false)]
+        } else {
+            &[(true, false), (false, false)]
+        };
+        let mut stream = None;
+        let mut failures = Vec::new();
+        for &(pinned, jpegdec) in attempts {
+            log.lock().unwrap_or_else(|error| error.into_inner()).clear();
+            let caps = if !pinned {
+                None
+            } else if is_mjpeg(&fourcc) {
+                Some(format!("image/jpeg,width={source_w},height={source_h}"))
+            } else {
+                match gst_raw_format(&fourcc) {
+                    Some(format) => Some(format!("video/x-raw,format={format},width={source_w},height={source_h}")),
+                    None => Some("video/x-raw".to_owned()),
+                }
+            };
+            match launch_camera_stream(node.index, caps.as_deref(), jpegdec, width, height, stop, &log) {
+                Ok(spawned) => {
+                    stream = Some(spawned);
+                    break;
+                }
+                Err(error) => failures.push(error),
+            }
+        }
+        let Some(mut stream) = stream else {
+            return Err(failures.join("；"));
+        };
+
+        let mut pump = match Pump::new(Kind::Camera, width, height, 0, CAMERA_FPS, channel, generation) {
+            Ok(pump) => pump,
+            Err(error) => {
+                // 编码器起不来也要把 gst 收干净，否则留下一个孤儿进程一直写管道。
+                stream.closing.store(true, Ordering::Release);
+                let _ = stream.child.kill();
+                let _ = stream.child.wait();
+                let _ = stream.reader.join();
+                return Err(error);
+            }
+        };
+        let mut scaler = BoxScaler::new(width, height);
+        // 与屏幕共用「信箱 → 缩放 → 编码 → 出片」这套循环，只是节拍是 20fps，
+        // 而且要多盯一个 `failed`：gst 中途断了得立刻收手。
+        let result = pipeline::frames_loop(
+            &mut pump,
+            &mut scaler,
+            &stream.mail,
+            &[stop, &stream.failed],
+            CAMERA_FPS,
+        );
+        // 先杀 gst 再 join：读线程可能正卡在等下一帧，杀掉子进程关掉管道让它立刻返回。
+        stream.closing.store(true, Ordering::Release);
+        let _ = stream.child.kill();
+        let _ = stream.child.wait();
+        let read = stream.reader.join().unwrap_or_else(|_| Err("采集线程异常退出".to_owned()));
+        crate::utils::trace_log::trace(&format!("camera 收工: 编码侧 {result:?} 采集侧 {read:?}"));
+        if stream.failed.load(Ordering::Acquire) {
+            return Err(match read {
+                Err(error) => error,
+                Ok(()) => "gst 采集链路意外中断".to_owned(),
+            });
+        }
+        result.and(read)
+    }
+
+    /// 一路已经跑起来的 gst 采集：子进程 + 读线程 + 信箱 + 中断标记。
+    struct CameraStream {
+        child: Child,
+        reader: std::thread::JoinHandle<Result<(), String>>,
+        mail: Arc<Mailbox>,
+        closing: Arc<AtomicBool>,
+        failed: Arc<AtomicBool>,
+    }
+
+    /// 起 gst 并等第一帧；4 秒没画面就算这次尝试失败（插件缺 / 格式协商不过）。
+    fn launch_camera_stream(
+        index: u32,
+        input_caps: Option<&str>,
+        jpegdec: bool,
+        width: u32,
+        height: u32,
+        stop: &Arc<AtomicBool>,
+        log: &Arc<std::sync::Mutex<String>>,
+    ) -> Result<CameraStream, String> {
+        let mut child = spawn_camera_gst(index, input_caps, jpegdec, width, height)?;
+        let stdout = child.stdout.take().ok_or_else(|| "gst stdout 没打开".to_owned())?;
+        // gst 的 stderr 收着：起不来时把最后一行塞进错误里，别让人去猜缺哪个插件。
+        if let Some(stderr) = child.stderr.take() {
+            let log = Arc::clone(log);
+            std::thread::spawn(move || {
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    crate::utils::trace_log::trace(&format!("gst: {line}"));
+                    let mut sink = log.lock().unwrap_or_else(|error| error.into_inner());
+                    sink.push_str(&line);
+                    sink.push('\n');
+                }
+            });
+        }
+
+        // `closing` 是「我们自己要关 gst」的标记：读线程看到它以后，管道 EOF 就不算故障、
+        // 也不去置 stop，这样这一级失败还能换下一级/下一台设备再试。
+        let closing = Arc::new(AtomicBool::new(false));
+        let failed = Arc::new(AtomicBool::new(false));
+        let mail = Arc::new(Mailbox::new());
+        let (reader_mail, reader_stop, reader_closing, reader_failed) = (
+            Arc::clone(&mail),
+            Arc::clone(stop),
+            Arc::clone(&closing),
+            Arc::clone(&failed),
+        );
+        let reader = std::thread::spawn(move || {
+            raw_frame_loop(
+                stdout,
+                &reader_mail,
+                &reader_stop,
+                Some(&reader_closing),
+                Some(&reader_failed),
+                width,
+                height,
+                "camera",
+                "gst",
+            )
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut started = false;
+        while Instant::now() < deadline {
+            if mail.pending() {
+                started = true;
+                break;
+            }
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !started {
+            closing.store(true, Ordering::Release);
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader.join();
+            let hint = log.lock().unwrap_or_else(|error| error.into_inner()).trim().to_owned();
+            return Err(match hint.lines().last() {
+                Some(line) if !line.is_empty() => format!("gst 没出画面：{line}"),
+                _ => "gst 没出画面（4 秒内一帧都没有）".to_owned(),
+            });
+        }
+        Ok(CameraStream { child, reader, mail, closing, failed })
+    }
+
+    /// 起 gst 子进程：V4L2 设备 → BGRA 裸帧写到 stdout。
+    fn spawn_camera_gst(
+        index: u32,
+        input_caps: Option<&str>,
+        jpegdec: bool,
+        width: u32,
+        height: u32,
+    ) -> Result<Child, String> {
+        let mut command = Command::new("gst-launch-1.0");
+        command
+            .arg("-q")
+            .arg("v4l2src")
+            .arg(format!("device=/dev/video{index}"))
+            // 显式用 mmap：v4l2loopback 的 dmabuf 支持看内核版本，别赌。
+            .arg("io-mode=mmap");
+        if let Some(caps) = input_caps {
+            command.arg("!").arg(caps);
+        }
+        if jpegdec {
+            command.arg("!").arg("jpegdec");
+        }
+        let caps = format!("video/x-raw,format=BGRA,width={width},height={height},framerate={CAMERA_FPS}/1");
+        command
+            .arg("!")
+            .arg("queue")
+            .arg("max-size-buffers=2")
+            .arg("leaky=downstream")
+            .arg("!")
+            .arg("videoconvert")
+            .arg("!")
+            .arg("videoscale")
+            .arg("add-borders=true")
+            .arg("!")
+            .arg("videorate")
+            .arg("!")
+            .arg(caps)
+            .arg("!")
+            .arg("fdsink")
+            .arg("fd=1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| format!("启动 gst-launch-1.0 失败（装 gstreamer1.0-tools / plugins-good 没？）：{error}"))
+    }
+
+    /// 从 gst stdout 按 W*H*4 读裸帧，覆盖信箱。
+    ///
+    /// `closing` 是我们自己关管道时的标记：那时 EOF 属正常收工，不报错也不置标志。
+    /// `failed` 有值时（相机路径）把「采集中断」记在它上面，而不是会话的 `stop`——
+    /// 这样启动失败换下一级/下一台设备时，不会把整个会话提前按停。
+    fn raw_frame_loop(
+        mut stdout: impl Read,
+        mail: &Mailbox,
+        stop: &Arc<AtomicBool>,
+        closing: Option<&Arc<AtomicBool>>,
+        failed: Option<&Arc<AtomicBool>>,
+        width: u32,
+        height: u32,
+        label: &'static str,
+        source: &'static str,
+    ) -> Result<(), String> {
+        let frame_len = (width as usize) * (height as usize) * 4;
+        let mut buf = vec![0u8; frame_len];
+        let (mut count, mut stat_at) = (0u32, Instant::now());
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            match stdout.read_exact(&mut buf) {
+                Ok(()) => {
+                    mail.publish(Captured { width, height, raw: buf.clone(), pixels: Pixels::Bgra });
+                    count += 1;
+                }
+                Err(error) => {
+                    let expected = stop.load(Ordering::Acquire)
+                        || closing.map_or(false, |flag| flag.load(Ordering::Acquire));
+                    if expected {
+                        return Ok(());
+                    }
+                    // 采集挂了要停编码侧，否则它会一直补上一帧，网页看着像卡住。
+                    match failed {
+                        Some(flag) => flag.store(true, Ordering::Release),
+                        None => stop.store(true, Ordering::Release),
+                    }
+                    return Err(format!("{source} 裸帧读取中断：{error}"));
+                }
+            }
+            if stat_at.elapsed() >= Duration::from_secs(2) {
+                let secs = stat_at.elapsed().as_secs_f64();
+                crate::utils::trace_log::trace(&format!(
+                    "cast {label} 采集侧: {:.1} 帧/秒 {source}",
+                    count as f64 / secs
+                ));
+                count = 0;
+                stat_at = Instant::now();
+            }
         }
     }
 }

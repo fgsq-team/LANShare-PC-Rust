@@ -11,6 +11,7 @@ pub mod dxgi;
 pub mod mf;
 pub mod fmp4;
 pub mod manager;
+pub mod pipeline;
 pub mod scale;
 pub mod source;
 
