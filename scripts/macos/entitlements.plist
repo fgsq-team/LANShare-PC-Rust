@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- hardened runtime 下碰摄像头必须有这条，否则 AVFoundation 拿不到设备。屏幕录制走 TCC
+	     授权，没有对应的 entitlement，别在这里加不存在的键。 -->
+	<key>com.apple.security.device.camera</key>
+	<true/>
+</dict>
+</plist>

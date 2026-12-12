@@ -1,6 +1,6 @@
 //! 平台无关的采集→编码→出片流水线。
 //!
-//! 屏幕/相机「帧从哪来」按平台隔离在 `source::{win,lin}`，帧拿到之后的事情——
+//! 屏幕/相机「帧从哪来」按平台隔离在 `source::{win,lin,mac}`，帧拿到之后的事情——
 //! 缩放、H.264 编码、fMP4 封装、单槽信箱、节拍与诊断——全在这里，两个平台共用。
 //!
 //! 分层：`source` 负责采集后端，`pipeline` 负责编码流水线，`fmp4` 负责字节封装，
@@ -173,8 +173,8 @@ impl<'a> Pump<'a> {
         result
     }
 
-    /// 只有 Windows 的相机后端（nokhwa 解码出 RGB）用得到；Linux 的 gst 直接给 BGRA。
-    #[cfg_attr(not(windows), allow(dead_code))]
+    /// 只有 Windows / macOS 的相机后端（nokhwa 解码出 RGB）用得到；Linux 的 gst 直接给 BGRA。
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     pub(super) fn push_rgb(&mut self, rgb: &[u8], pts_us: i64) -> Result<(), String> {
         let source = RgbSliceU8::new(rgb, (self.width as usize, self.height as usize));
         let yuv = YUVBuffer::from_rgb8_source(source);
@@ -432,7 +432,8 @@ impl Mailbox {
 /// 屏幕编码侧主循环：从信箱按 30fps 取帧、缩放、编码、出片。
 ///
 /// 采集线程由各平台后端自己起（`source::win` 的桌面复制 / xcap，
-/// `source::lin` 的 PipeWire 读取线程），它只管把帧 `publish` 到 `mail`。
+/// `source::lin` 的 PipeWire 读取线程，`source::mac` 的 ScreenCaptureKit 回调），
+/// 它只管把帧 `publish` 到 `mail`。
 /// 这里只认「信箱里最新一帧」，不关心帧从哪来。
 pub(super) fn screen_loop(
     pump: &mut Pump<'_>,
@@ -491,10 +492,10 @@ pub(super) fn frames_loop(
 
 /// 相机编码侧主循环：从 nokhwa 相机读帧、按尺寸变化重建编码器、编码出片。
 ///
-/// 只有 Windows 走这条路（Media Foundation 协商）。Linux 的相机不经过 nokhwa——
-/// 它的 V4L2 后端会把格式表算成空、连 `RequestedFormatType::None` 都过不去，
+/// Windows（Media Foundation 协商）与 macOS（AVFoundation）走这条路。Linux 的相机不经过
+/// nokhwa——它的 V4L2 后端会把格式表算成空、连 `RequestedFormatType::None` 都过不去，
 /// 详见 `source::lin` 的说明；那边由 gst 出裸帧，直接复用 `screen_loop`。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(super) fn camera_loop(
     camera: &mut nokhwa::Camera,
     channel: &Arc<Channel>,

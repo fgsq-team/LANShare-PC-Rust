@@ -1,11 +1,12 @@
 //! 采集与编码后端。协议层只认 `Channel` 的几个回调，采集怎么来与它无关。
 //!
-//! 顶层 `start()` 只做平台分发，下面两个模块各自负责「帧从哪来」：
+//! 顶层 `start()` 只做平台分发，下面三个模块各自负责「帧从哪来」：
 //! - `win`：DXGI 桌面复制 → xcap 兜底，相机走 Media Foundation；
-//! - `lin`：mutter ScreenCast + PipeWire(gst) → xcap(X11) 兜底，相机走 V4L2。
+//! - `lin`：mutter ScreenCast + PipeWire(gst) → xcap(X11) 兜底，相机走 V4L2；
+//! - `mac`：ScreenCaptureKit（xcap 的常驻会话），相机走 AVFoundation。
 //!
-//! 帧拿到之后的事情（缩放、编码、封装、分发）全在 `pipeline`，两个平台共用。
-//! macOS 没有采集实现，`start()` 会回一个 error 状态，网页端把按钮显示成
+//! 帧拿到之后的事情（缩放、编码、封装、分发）全在 `pipeline`，三个平台共用。
+//! 其它没有采集实现的平台，`start()` 会回一个 error 状态，网页端把按钮显示成
 //! 「失败：…」，不会假装能推流。
 
 use std::sync::atomic::AtomicBool;
@@ -38,7 +39,17 @@ pub fn start(kind: Kind, front: bool, channel: Arc<Channel>, generation: u64, st
         }
         return;
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        let result = mac::capture(kind, front, &channel, generation, &stop, &engine);
+        crate::utils::trace_log::trace(&format!("cast {} 采集返回 gen={generation}: {result:?}", kind.label()));
+        match result {
+            Ok(()) => channel.on_capture_stopped(generation),
+            Err(message) => channel.on_capture_error(generation, message),
+        }
+        return;
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         let _ = (front, stop, engine);
         channel.on_capture_error(generation, format!("{} 采集暂未在此平台实现", kind.label()));
@@ -1427,5 +1438,222 @@ mod lin {
                 stat_at = Instant::now();
             }
         }
+    }
+}
+
+// ———————————————————————————— macOS ————————————————————————————
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use std::sync::atomic::Ordering;
+    use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::web::cast::pipeline::{Captured, Mailbox, Pixels, Pump};
+    use crate::web::cast::scale::BoxScaler;
+
+    /// 两个后端都靠 TCC 授权，没授权时底层只回一句英文错误，网页端看不懂。
+    const PERMISSION_HINT: &str =
+        "（系统设置 → 隐私与安全性 → 屏幕录制 / 摄像头，给运行本程序的终端或应用授权后重试）";
+
+    pub(super) fn capture(
+        kind: Kind,
+        front: bool,
+        channel: &Arc<Channel>,
+        generation: u64,
+        stop: &Arc<AtomicBool>,
+        engine: &Arc<Engine>,
+    ) -> Result<(), String> {
+        let _ = engine;
+        crate::utils::trace_log::trace(&format!("cast start kind={} front={front}", kind.label()));
+        if std::env::var_os("LANSHARE_CAST_TEST").is_some() {
+            return pipeline::test_pattern(channel, generation, stop);
+        }
+        match kind {
+            Kind::Screen => screen(channel, generation, stop),
+            Kind::Camera => camera(front, channel, generation, stop),
+        }
+    }
+
+    // —————————————————————— 屏幕采集 ——————————————————————
+
+    fn screen(channel: &Arc<Channel>, generation: u64, stop: &Arc<AtomicBool>) -> Result<(), String> {
+        let monitor = xcap::Monitor::all()
+            .map_err(|error| format!("枚举显示器失败：{error}"))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| "没有可用显示器".to_owned())?;
+        // `width()` / `height()` 是显示器点数，采集侧同样按 `OutputSize::Logical` 要点数分辨率，
+        // 两边口径一致：Retina 屏上不会这边按像素、那边按点算出两套尺寸。
+        let (source_w, source_h) = (
+            monitor.width().map_err(|error| format!("读显示器宽度失败：{error}"))?,
+            monitor.height().map_err(|error| format!("读显示器高度失败：{error}"))?,
+        );
+        drop(monitor);
+        let (width, height) = pipeline::target_size(source_w, source_h);
+        let fps = pipeline::SCREEN_FPS;
+
+        let mut pump = Pump::new(Kind::Screen, width, height, 0, fps, channel, generation)?;
+        let mut scaler = BoxScaler::new(width, height);
+        crate::utils::trace_log::trace(&format!(
+            "cast screen 尺寸: 显示器 {source_w}x{source_h} -> 编码 {width}x{height} @{fps}fps"
+        ));
+
+        // 采集会话在采集线程里起（ScreenCaptureKit 要阻塞等 shareable content），起不起来
+        // 通过 `ready` 告诉这边：权限没给时立刻把错误带给网页端，而不是让编码侧对着空信箱
+        // 一直补帧，看着像「推流成功但画面不动」。
+        let mail = Arc::new(Mailbox::new());
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let capture = {
+            let mail = Arc::clone(&mail);
+            let stop = Arc::clone(stop);
+            std::thread::spawn(move || capture_loop(mail, stop, ready_tx))
+        };
+        match ready_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                let _ = capture.join();
+                return Err(error);
+            }
+            Err(_) => {
+                let _ = capture.join();
+                return Err(format!("采集线程异常退出{PERMISSION_HINT}"));
+            }
+        }
+
+        let result = pipeline::screen_loop(&mut pump, &mut scaler, &mail, stop, fps);
+        let _ = capture.join();
+        result
+    }
+
+    fn capture_loop(mail: Arc<Mailbox>, stop: Arc<AtomicBool>, ready: SyncSender<Result<(), String>>) {
+        match start_stream() {
+            Ok((recorder, frames)) => {
+                let _ = ready.send(Ok(()));
+                pump_frames(recorder, frames, &mail, &stop);
+            }
+            Err(error) => {
+                let _ = ready.send(Err(error));
+            }
+        }
+    }
+
+    /// 起一条 ScreenCaptureKit 常驻会话：与 Windows 的桌面复制一样是一次建好、后续帧由
+    /// 回调送出，不像逐帧 `capture_image()` 那样每帧新建一次抓屏。
+    fn start_stream() -> Result<(xcap::VideoRecorder, Receiver<xcap::Frame>), String> {
+        let monitor = xcap::Monitor::all()
+            .map_err(|error| format!("枚举显示器失败：{error}"))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| "没有可用显示器".to_owned())?;
+        let options = xcap::VideoRecorderOptions::default()
+            .fps(pipeline::SCREEN_FPS)
+            .output_size(xcap::OutputSize::Logical);
+        let (recorder, frames) = monitor
+            .video_recorder_with_options(options)
+            .map_err(|error| format!("ScreenCaptureKit 起不来：{error}{PERMISSION_HINT}"))?;
+        recorder
+            .start()
+            .map_err(|error| format!("ScreenCaptureKit 启动失败：{error}{PERMISSION_HINT}"))?;
+        Ok((recorder, frames))
+    }
+
+    fn pump_frames(recorder: xcap::VideoRecorder, frames: Receiver<xcap::Frame>, mail: &Mailbox, stop: &AtomicBool) {
+        let (mut count, mut stat_at) = (0u32, Instant::now());
+        while !stop.load(Ordering::Acquire) {
+            match frames.recv_timeout(Duration::from_millis(200)) {
+                Ok(frame) => {
+                    mail.publish(Captured {
+                        width: frame.width,
+                        height: frame.height,
+                        raw: frame.raw,
+                        pixels: Pixels::Rgba,
+                    });
+                    count += 1;
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            if stat_at.elapsed() >= Duration::from_secs(2) {
+                let secs = stat_at.elapsed().as_secs_f64();
+                crate::utils::trace_log::trace(&format!(
+                    "cast screen 采集侧: {:.1} 帧/秒 ScreenCaptureKit",
+                    count as f64 / secs
+                ));
+                count = 0;
+                stat_at = Instant::now();
+            }
+        }
+        // 先丢接收端再停流：帧走的是零容量通道，回调里正卡在 send 上的那一帧没人接就
+        // 永远醒不过来，stop 会白等到超时。
+        drop(frames);
+        let _ = recorder.stop();
+    }
+
+    // —————————————————————— 相机 ——————————————————————
+
+    fn camera(front: bool, channel: &Arc<Channel>, generation: u64, stop: &Arc<AtomicBool>) -> Result<(), String> {
+        use nokhwa::query;
+        use nokhwa::utils::ApiBackend;
+
+        let devices = query(ApiBackend::AVFoundation).map_err(|error| format!("枚举摄像头失败：{error}"))?;
+        if devices.is_empty() {
+            return Err("没有可用摄像头".to_owned());
+        }
+        // PC 没有「前置/后置」概念：`front=false`（网页初始值，手机上表示后置）取第一台，
+        // `front=true` 取第二台；只有一台时切换就是重建同一个会话。
+        let preferred = usize::from(front) % devices.len();
+        let mut camera = None;
+        let mut failure = String::new();
+        for offset in 0..devices.len() {
+            let index = (preferred + offset) % devices.len();
+            match open_camera(index) {
+                Ok(opened) => {
+                    crate::utils::trace_log::trace(&format!(
+                        "camera opened index={index} name={}",
+                        devices[index].human_name()
+                    ));
+                    camera = Some(opened);
+                    break;
+                }
+                Err(error) => failure = format!("{}：{error}", devices[index].human_name()),
+            }
+        }
+        let Some(mut camera) = camera else {
+            return Err(if failure.is_empty() {
+                "没有可用摄像头".to_owned()
+            } else {
+                format!("打开摄像头 {failure}{PERMISSION_HINT}")
+            });
+        };
+        pipeline::camera_loop(&mut camera, channel, generation, stop)
+    }
+
+    fn open_camera(index: usize) -> Result<nokhwa::Camera, String> {
+        use nokhwa::pixel_format::RgbFormat;
+        use nokhwa::utils::{CameraIndex, RequestedFormat, RequestedFormatType};
+
+        // AVFoundation 自己会协商格式，不需要 Windows 那套「先问 Media Foundation」：
+        // 先要最高帧率（投屏看的是流畅度），拿不到再退到最高分辨率。
+        let mut failure = String::new();
+        for kind in [
+            RequestedFormatType::AbsoluteHighestFrameRate,
+            RequestedFormatType::AbsoluteHighestResolution,
+        ] {
+            let request = RequestedFormat::new::<RgbFormat>(kind);
+            let mut opened = match nokhwa::Camera::new(CameraIndex::Index(index as u32), request) {
+                Ok(opened) => opened,
+                Err(error) => {
+                    failure = format!("打开失败：{error}");
+                    continue;
+                }
+            };
+            match opened.open_stream() {
+                Ok(()) => return Ok(opened),
+                Err(error) => failure = format!("启动失败：{error}"),
+            }
+        }
+        Err(failure)
     }
 }

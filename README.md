@@ -142,6 +142,7 @@ LANShare-RS/
 │   └── model.rs            # 设备 / 消息 / 传输的数据模型
 ├── assets/                 # 图标、Material 图标集、内嵌网页前端、exe 资源
 ├── img/                    # README 界面截图
+├── scripts/                # macOS 安装包（.app + .dmg）打包脚本
 ├── build.rs                # 注入数值版本号 + Windows 嵌图标
 └── Cargo.toml
 ```
@@ -183,6 +184,23 @@ cargo build --release
 ```
 
 `build.rs` 在 Windows 上会把 `assets/win/LANShare.ico` 嵌进 exe；这一步失败只报 `cargo:warning`，不影响构建结果。
+
+### macOS 安装包（DMG）
+
+```bash
+scripts/macos/build-macos-dmg.sh           # cargo build --release 后打成 dist/LANShare-RS-<版本>-macos-<架构>.dmg
+scripts/macos/build-macos-dmg.sh --debug   # 打包 target/debug 的产物，验证打包流程用
+```
+
+脚本把可执行文件装进 `LANShare-RS.app`（`Info.plist`、由 `assets/img/app_icon.png` 生成的 `AppIcon.icns`、`NSCameraUsageDescription`），签名后连同一个指向 `/Applications` 的软链压成只读 dmg。默认是 ad-hoc 签名，本机双击可跑，但 ad-hoc 按 cdhash 认身份，每次重新构建后屏幕录制 / 摄像头授权要重新给。
+
+正式发布要 Developer ID 证书加公证，脚本都接好了：
+
+```bash
+CODESIGN_IDENTITY="Developer ID Application: …（TEAMID）" NOTARY_PROFILE=lanshare scripts/macos/build-macos-dmg.sh
+```
+
+给了证书才会开 hardened runtime、时间戳与 [`scripts/macos/entitlements.plist`](scripts/macos/entitlements.plist)（hardened runtime 下摄像头必须显式给 entitlement，屏幕录制走 TCC 不需要）。`NOTARY_PROFILE` 是 `xcrun notarytool store-credentials` 存下来的那份凭据，也可以换成 `NOTARY_KEY` + `NOTARY_KEY_ID` + `NOTARY_ISSUER`（App Store Connect API Key）；公证通过后票据钉进 dmg。Developer ID 证书要用付费开发者账号在 Apple 申请，脚本造不出来；Apple Development 证书只能本机用，过不了公证。
 
 ### 测试
 
@@ -281,7 +299,7 @@ version-code = 2612001   # 前四位 YYMM + 末三位流水
 - **「选择设备发送」是单选语义** — 点一行即发，暂不支持勾选多台定向群发
 - **剪贴板图片缓存不做自动清理** — 长期使用会累积截图副本，需要时手动清 `cache/images/`
 - **弹框走程序自己的遮罩面板** — 不起系统模态框，观感与主界面统一
-- **只有 zip 发布物** — 更新通道里的 `fileUrl` 指向 zip，仓库不含安装包制作脚本
+- **只有 zip 发布物** — 更新通道里的 `fileUrl` 指向 zip；macOS 的 dmg 由 `scripts/macos/build-macos-dmg.sh` 手工出，不进更新通道
 
 ## 故障排查
 

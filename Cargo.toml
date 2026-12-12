@@ -38,10 +38,10 @@ base64 = "0.23.1"
 qrcode = { version = "0.14.1", default-features = false, features = ["svg"] }
 
 # 网页投屏 / 远程相机：编码流水线（pipeline）跨平台共用 openh264，从源码用 cc 构建，
-# 不需要系统装 FFmpeg。xcap 在 Windows 走 WGC、Linux 走 X11 兜底，两个平台都要能编。
-# 采集后端（DXGI / Media Foundation / mutter / V4L2）才按 platform 隔离，见下面两段 target deps。
+# 不需要系统装 FFmpeg。采集后端（DXGI / Media Foundation / mutter / V4L2）才按 platform
+# 隔离，见下面两段 target deps——xcap 只在 Windows / Linux 的采集后端里用到，跟着一起放过去，
+# 否则 macOS（没有采集实现）会报 unused dependency。
 openh264 = "0.9"
-xcap = { version = "0.9", features = ["wgc"] }
 
 # 只保留引擎需要的几样 Win32 能力：时区、电量、网卡，图片预览「复制到剪贴板」的位图通路
 # （CF_DIB 手写 DIB 交给 SetClipboardData——arboard 这类 crate 装不上，见 utils::clipboard），
@@ -73,6 +73,9 @@ windows = { version = "0.62", features = [
     "Win32_System_Com",
 ] }
 
+# 投屏抓屏兜底：DXGI 桌面复制拿不到时退回 xcap 逐帧抓屏（WGC）。
+xcap = { version = "0.9", features = ["wgc"] }
+
 # 缩放不用第三方库：`fast_image_resize` 按「像素类型 × 方向 × 指令集」各生成
 # 一份 SIMD kernel，泛型内联后全部实例化进我们的编译单元，光它加 rayon 就
 # 6.04 MB（v2.1.0 体积增量的 86%）。投屏只需要「4 通道、任意比例、面积平均」
@@ -97,6 +100,15 @@ winreg = "0.56.0"
 [target.'cfg(target_os = "linux")'.dependencies]
 v4l = "0.14"
 zbus = { version = "5", features = ["blocking-api"] }
+# mutter ScreenCast 不可用时的 X11 兜底抓屏。
+xcap = { version = "0.9", features = ["wgc"] }
+
+# macOS：屏幕走 ScreenCaptureKit（xcap 的 VideoRecorder，常驻会话，帧由回调送出来），
+# 相机走 AVFoundation（nokhwa 的 input-avfoundation）。两者都要系统授权：
+# 「系统设置 → 隐私与安全性 → 屏幕录制 / 摄像头」。
+[target.'cfg(target_os = "macos")'.dependencies]
+xcap = "0.9"
+nokhwa = { version = "0.10", features = ["input-avfoundation"] }
 
 # 把 LANShare 图标嵌进 exe（资源管理器/快捷方式显示），仅 Windows 构建期需要。
 [target.'cfg(windows)'.build-dependencies]

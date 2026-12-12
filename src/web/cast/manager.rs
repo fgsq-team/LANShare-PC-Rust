@@ -90,10 +90,11 @@ impl Status {
     }
 }
 
-/// 当前采集/编码后端是否可用。Windows（DXGI + Media Foundation）与 Linux
-/// （mutter ScreenCast / X11 + V4L2）都实现了，其它平台不下发菜单。
+/// 当前采集/编码后端是否可用。Windows（DXGI + Media Foundation）、Linux
+/// （mutter ScreenCast / X11 + V4L2）、macOS（ScreenCaptureKit + AVFoundation）都实现了，
+/// 其它平台不下发菜单。
 pub fn capture_supported() -> bool {
-    cfg!(any(windows, target_os = "linux"))
+    cfg!(any(windows, target_os = "linux", target_os = "macos"))
 }
 
 // —————————————————————— 客户端队列 ——————————————————————
