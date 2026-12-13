@@ -8,6 +8,6 @@ fn main() {
     if windui::claim_instance("LANShare-RS") == windui::InstanceRole::Handoff {
         return;
     }
-    LANShare_RS::app::run();
+    lanshare_rs::app::run();
 }
 

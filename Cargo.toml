@@ -3,6 +3,12 @@ name = "LANShare-RS"
 version = "2.1.1"
 edition = "2024"
 
+# 库名得给一个：包名里的 `-` 会被 Cargo 换成 `_`，得到的 crate 名 `LANShare_RS`
+# 带着大写，`non_snake_case` 每次构建都报一条。改成小写蛇形即可，**包名与产物名
+# 一个字都不动**——可执行文件仍按包名走 `LANShare-RS`，打包脚本不用改。
+[lib]
+name = "lanshare_rs"
+
 # 数值版本号：发版时和上面的 `version` 一起改。它放不进 `version` 字段——Cargo 用 semver 解析，
 # 硬要求「主.次.修订」三段，单个整数直接报错；写成 `2611001.0.0` 虽然合法，但版本名会跟着变成
 # `V2611001.0.0`，「关于」页、exe 版本资源和查询串里的 versionName 全被带歪。所以放这儿：

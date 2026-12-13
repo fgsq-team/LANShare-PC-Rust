@@ -308,6 +308,12 @@ fn bubble_card(bubble: Bubble, skin: Skin, tx: &Sender<Msg>) -> Element {
 
 /// 文本气泡的正文。用富文本控件而非 label：为的是「拖选 + Ctrl+C 复制」，
 /// 这也正是原版给文本气泡开 `IsTextSelectionEnabled` 的意图。
+///
+/// `copy_menu(false)` 关掉控件自带的右键菜单（「复制 / 复制全部 / 全选」）：
+/// 那几项是 windui 内部直接写剪贴板的，**只试一次 `OpenClipboard`，失败静默**——
+/// 撞上别的程序占着剪贴板，用户看到的就是「右键点复制，一点反应没有」。
+/// 关掉之后右键会冒泡到气泡上，由 `bubble_menu` 给出「复制文本 / 自由复制文本」，
+/// 走 `Msg::Copy` → `utils::clipboard::set_text`（带重试），成功失败都有提示。
 fn text_body(text: &str, skin: Skin, mine: bool) -> Element {
     Element::rich(RichDoc::new().para(text.to_owned()))
         .font_size(theme::FONT_BODY)
@@ -315,6 +321,7 @@ fn text_body(text: &str, skin: Skin, mine: bool) -> Element {
         // 折行宽度得显式给：控件不会替我们消化「气泡上限减去内边距」
         .max_width(theme::BUBBLE_MAX_WIDTH - 2 * theme::TEXT_PAD_X)
         .fg(skin.bubble_text(mine))
+        .copy_menu(false)
 }
 
 /// 文件（文件夹）形态：白底图块 + 名称/大小/进度/状态胶囊。

@@ -86,9 +86,11 @@ impl Pump {
             }
             Msg::FreeCopyText(text) => self.state.borrow_mut().open_free_copy(text),
             Msg::CopyFreeCopy => {
-                ctx.clipboard_set(&ui.free_copy_text.get());
-                ctx.toast_ok("文本已复制到剪切板");
-                self.state.borrow_mut().close_free_copy();
+                let text = ui.free_copy_text.get();
+                // 复制失败就留着对话框：关掉它用户只剩一句报错，连自己拖选着拷都没得选。
+                if copy_text(ctx, &text) {
+                    self.state.borrow_mut().close_free_copy();
+                }
             }
             Msg::CloseFreeCopy => self.state.borrow_mut().close_free_copy(),
             Msg::PreviewImage(path) => self.open_preview(ctx, path),
@@ -189,8 +191,7 @@ impl Pump {
             Msg::SystemTheme(dark) => self.system_theme(dark),
             Msg::Refresh => self.state.borrow_mut().refresh(),
             Msg::Copy(text) => {
-                ctx.clipboard_set(&text);
-                ctx.toast_ok("已复制到剪贴板");
+                copy_text(ctx, &text);
             }
             Msg::StopCast => {
                 // 停在通道这一层：网页端会收到同一条 `stopped` 状态，播放器自己收摊，
@@ -209,5 +210,29 @@ impl Pump {
         // 拖放、选择框之类的动作可能悄悄改了提示条，一律同步一次
         self.sync(true);
         crate::utils::trace_log::trace("dispatch done+sync");
+    }
+}
+
+/// 把文本写进剪贴板，并按**真实结果**给提示。返回是否真的写进去了。
+///
+/// 不用 `ctx.clipboard_set`：它只试一次 `OpenClipboard`，被别的进程占着就静默什么都不做，
+/// 而调用点过去照样弹「已复制」——用户看到的就是「按钮点了没反应」。Windows 走
+/// `utils::clipboard` 的重试版并把失败阶段说给用户；其余平台仍交给 windui 的跨平台实现。
+fn copy_text(ctx: &mut EventCtx, text: &str) -> bool {
+    match crate::utils::clipboard::set_text(text) {
+        Ok(()) => {
+            ctx.toast_ok("已复制到剪贴板");
+            true
+        }
+        Err(crate::utils::clipboard::Error::Unsupported) => {
+            ctx.clipboard_set(text);
+            ctx.toast_ok("已复制到剪贴板");
+            true
+        }
+        Err(error) => {
+            crate::utils::trace_log::trace(&format!("复制文本失败：{error}"));
+            ctx.toast_err(format!("复制失败：{error}"));
+            false
+        }
     }
 }

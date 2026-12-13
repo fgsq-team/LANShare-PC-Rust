@@ -190,9 +190,45 @@ pub fn run() {
         }
     });
 
+    // 气泡「划选 → Ctrl+C」的兜底标志：见 `on_tick` 与 `on_shortcut` 两处说明。
+    let copy_retry = Rc::new(Cell::new(false));
+
     let on_tick = {
         let pump = pump.clone();
+        // 首拍把控件树里的剪贴板后端换成我们的重试版：气泡内建的 Ctrl+C 直接走
+        // `Tree.clipboard`，windui 那份只试一次 `OpenClipboard`、失败静默，用户看到的
+        // 就是「选中了按 Ctrl+C 没反应」。App 不对外暴露树，唯一的入口是这里的 `ctx`，
+        // 而首拍必定早于任何一次用户按键。
+        let clip_installed = Rc::new(Cell::new(false));
+        let copy_retry = Rc::clone(&copy_retry);
         move |ctx: &mut EventCtx| {
+            if !clip_installed.replace(true) {
+                crate::utils::clipboard::install(ctx.tree_mut());
+            }
+            // Ctrl+C 兜底：这一下冒到了应用层，说明富文本没吃到它（它吃到就会返回 true，
+            // 压根到不了这里）。焦点是靠不住的——拖选并不总会把焦点落到富文本上，
+            // 那就按「指针停在哪段文字上」把键直接派给那个富文本节点。
+            if copy_retry.take() {
+                if let Some(rich) = copy_target(ctx) {
+                    let res = ctx.tree_mut().dispatch_key(
+                        windui::event::KeyEvent {
+                            key: Key::Other(0x43),
+                            pressed: true,
+                            shift: false,
+                            ctrl: true,
+                            alt: false,
+                            meta: false,
+                        },
+                        Some(rich),
+                    );
+                    crate::utils::trace_log::trace(&format!(
+                        "Ctrl+C 兜底：派给 {rich:?} consumed={}",
+                        res.consumed
+                    ));
+                } else {
+                    crate::utils::trace_log::trace("Ctrl+C 兜底：没找到富文本节点");
+                }
+            }
             pump.tick();
             // 隐藏判据：自维护的 in_tray 标志为主（框架的 visible 在 SW_HIDE 后不刷新），
             // 再拿 minimized 兜底——最小化已不再转隐藏，但窗口同样看不见，后台来的内容照样该弹。
@@ -247,18 +283,36 @@ pub fn run() {
 
     app = app
         .on_interval(TICK, on_tick)
-        .on_shortcut(move |_shortcut, event| {
+        .on_shortcut(move |shortcut, event| {
+            // 字母键在框架里有两个形态：`WM_KEYDOWN` 走 `map_vk` 给出 `Key::Other(VK)`，
+            // `WM_CHAR` 给出 `Key::Char(c)`。文档示例只写后者，真实按键却是前者，
+            // 所以两种都认——否则快捷键在 Windows 上永远不触发。
+            let letter = |key: Key, upper: char| match key {
+                Key::Char(c) => c.eq_ignore_ascii_case(&upper),
+                Key::Other(vk) => vk == upper.to_ascii_uppercase() as u32,
+                _ => false,
+            };
             // Ctrl+L 回搜索框。多行输入框自己吃掉了 Ctrl+Enter（那是「发送」），
             // 所以这里不重复接管，免得发两遍。
-            if event.pressed && event.ctrl && !event.alt && !event.meta && event.key == Key::Char('L') {
+            if event.pressed && event.ctrl && !event.alt && !event.meta && letter(event.key, 'L') {
                 on_search();
+                return true;
+            }
+            // Ctrl+C：正常情况富文本气泡自己吃掉并复制，压根到不了这里。能到这儿说明
+            // 那一次分发没落到控件上，记下焦点节点交给下一拍补投。
+            if event.pressed && event.ctrl && !event.alt && !event.meta && letter(event.key, 'C') {
+                crate::utils::trace_log::trace(&format!(
+                    "Ctrl+C 冒到应用层：focus={:?}",
+                    shortcut.focused_node()
+                ));
+                copy_retry.set(true);
                 return true;
             }
             // Ctrl+V 发剪贴板里的文件/图片。框架先派给焦点控件、没被消费才落到这里：
             // 焦点在输入框时走控件自己的粘贴（文本粘贴 / `on_paste_image`），这条路不会
             // 抢它的键。真正管这件事的是 `app::paste`——它统一了三个触发点（控件回调、
             // 这里、按键观察线程），并做「同一次按键只发一遍」的去重。
-            if event.pressed && event.ctrl && !event.alt && !event.meta && event.key == Key::Char('V') {
+            if event.pressed && event.ctrl && !event.alt && !event.meta && letter(event.key, 'V') {
                 return crate::app::from_clipboard(&paste_tx);
             }
             false
@@ -307,4 +361,94 @@ fn pump_ready_thumbs(tx: Sender<Msg>) {
 fn build_initial(state: &ChatApp) -> Theme {
     let config = state.settings();
     theme::build_theme(state.skin(), &config.font_family, config.font_size)
+}
+
+/// Ctrl+C 该派给哪个富文本节点。
+///
+/// 优先当前焦点；焦点不在富文本上时（拖选并不总会把焦点落到控件上），退到「指针
+/// 停在哪儿」——按下 Ctrl+C 的时刻，鼠标通常还停在刚选中的那段字上。
+///
+/// 命中点常常不是富文本本体而是它外面的气泡（内边距、圆角那一圈），所以先沿父链
+/// 找，再在子树里找；子树里必须**恰好只有一个**富文本才采用，否则宁可不动——
+/// 猜错消息比不复制更糟。
+fn copy_target(ctx: &mut EventCtx) -> Option<windui::core::NodeId> {
+    let mut start = ctx.focused_node();
+    if let Some(id) = start {
+        if is_rich(ctx.tree_mut(), id) {
+            return Some(id);
+        }
+    } else if let Some(point) = cursor_in_client() {
+        start = ctx.tree_mut().hit_test(point);
+    }
+    let start = start?;
+
+    let mut node = Some(start);
+    while let Some(id) = node {
+        if is_rich(ctx.tree_mut(), id) {
+            return Some(id);
+        }
+        node = ctx.tree_mut().get(id).and_then(|n| n.parent);
+    }
+
+    let mut found = Vec::new();
+    collect_rich(ctx.tree_mut(), start, 6, &mut found);
+    if found.len() == 1 {
+        found.pop()
+    } else {
+        None
+    }
+}
+
+/// 这个节点是不是富文本控件（唯一会在 Ctrl+C 上主动复制的控件）。
+fn is_rich(tree: &mut windui::core::Tree, id: windui::core::NodeId) -> bool {
+    tree.get_mut(id)
+        .and_then(|node| node.widget.as_any_mut())
+        .and_then(|any| any.downcast_mut::<windui::ui::RichText>())
+        .is_some()
+}
+
+/// 收集子树里的富文本节点，`limit` 是层数上限（气泡嵌套很浅，6 层足够）。
+fn collect_rich(
+    tree: &mut windui::core::Tree,
+    id: windui::core::NodeId,
+    depth: usize,
+    out: &mut Vec<windui::core::NodeId>,
+) {
+    if depth == 0 || out.len() > 1 {
+        return;
+    }
+    if is_rich(tree, id) {
+        out.push(id);
+        return;
+    }
+    let children = match tree.get(id) {
+        Some(node) => node.children.clone(),
+        None => return,
+    };
+    for child in children {
+        collect_rich(tree, child, depth - 1, out);
+    }
+}
+
+/// 指针在本窗口客户区里的逻辑坐标。
+///
+/// 键盘事件只在窗口活动时到达，所以前台窗口就是本窗口，不必自己找句柄。
+#[cfg(windows)]
+fn cursor_in_client() -> Option<windui::geometry::Point> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::ScreenToClient;
+    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow};
+    unsafe {
+        let mut point = POINT::default();
+        GetCursorPos(&mut point).ok()?;
+        if !ScreenToClient(GetForegroundWindow(), &mut point).as_bool() {
+            return None;
+        }
+        Some(windui::geometry::Point::new(point.x, point.y))
+    }
+}
+
+#[cfg(not(windows))]
+fn cursor_in_client() -> Option<windui::geometry::Point> {
+    None
 }

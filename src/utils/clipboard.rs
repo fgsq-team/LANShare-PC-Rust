@@ -1,6 +1,8 @@
-//! 系统剪贴板：把位图写进去，也把文件列表与位图读出来。
+//! 系统剪贴板：把文本/位图写进去，也把文件列表与位图读出来。
 //!
-//! 文本不用这里：windui 自带 `EventCtx::clipboard_set(&str)`，三平台都实现好了。
+//! 文本写在 Windows 上也归这里（[`set_text`]）：windui 的 `EventCtx::clipboard_set`
+//! 只试一次 `OpenClipboard`，失败静默，而气泡的 Ctrl+C 正是走它。控件树里的那一份
+//! 由 [`install`] 换成转发版，于是「控件内建复制」与「右键菜单复制」落到同一个重试实现。
 //! 图片它没有，而 `arboard` 这类跨平台剪贴板 crate 在当前环境装不上（cargo 到镜像源的
 //! TLS 握手失败，本地缓存里也没有对应的 crate），所以写侧走 Win32 的 `CF_DIB`——
 //! `windows` crate 本项目本来就有，只多开三个 feature，零下载。
@@ -50,6 +52,146 @@ pub fn set_image(rgba: &[u8], width: u32, height: u32) -> Result<(), Error> {
     {
         let _ = (rgba, width, height);
         Err(Error::Unsupported)
+    }
+}
+
+/// 把纯文本写进剪贴板。
+///
+/// 和 `set_image` 一样只有 Windows 有实现，其余平台返 `Err(Unsupported)` 让调用方决定
+/// 退回 windui 的跨平台实现（`EventCtx::clipboard_set`）。
+///
+/// 为什么不直接用 windui 的那个：它只试一次 `OpenClipboard`，撞上别人占着剪贴板就
+/// **静默返回**，调用点却照样弹「已复制」。文本复制的失败率比图片高得多——浏览器、
+/// 输入法、剪贴板历史、各种托盘工具随时都在开合它——所以这里带重试，并且如实报错。
+pub fn set_text(text: &str) -> Result<(), Error> {
+    #[cfg(windows)]
+    {
+        win32_set_text(text)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        Err(Error::Unsupported)
+    }
+}
+
+/// 把项目自己的剪贴板后端装进控件树。
+///
+/// 富文本气泡的 **Ctrl+C 与内建右键「复制 / 复制全部」都不经过本模块的菜单**——
+/// 它们在控件内部直接调 `Tree.clipboard`（windui `ui/rich.rs` 的 `on_event`：
+/// `ctx.clipboard_set(&text)`），而那份实现是 windui 自带的：`OpenClipboard` 只试
+/// 一次，撞上占用就**静默返回**，控件却照样当复制成功。用户于是看到「选中了、按了，
+/// 一点反应没有」。
+///
+/// 换掉这一份之后，同一条路径改走 [`set_text`] 的重试写入，右键菜单与本模块自己那条
+/// 通道也终于共用同一个后端，不存在「一边能复制、一边不能」的分裂。
+///
+/// 注入时机由调用方定（`run.rs` 的首拍）；本函数可以重复调用，幂等。
+pub fn install(tree: &mut windui::core::Tree) {
+    tree.clipboard = Some(Box::new(ReliableClipboard));
+}
+
+/// `Tree.clipboard` 的实现：读取一律转发给 windui（跨平台且读失败无副作用），
+/// 写入在 Windows 上换成带重试的本模块实现。
+struct ReliableClipboard;
+
+impl windui::core::ClipboardProvider for ReliableClipboard {
+    fn get_text(&self) -> Option<String> {
+        windui::platform::Clipboard.get_text()
+    }
+
+    fn set_text(&self, text: &str) {
+        #[cfg(windows)]
+        {
+            // 这条接口没有返回值也没有回调，写不进去也没法当场弹提示——只能留一行
+            // 日志，用户说「按了没反应」时好判断是没走到这儿，还是走到了却没写进去。
+            let chars = text.chars().count();
+            match set_text(text) {
+                Ok(()) => crate::utils::trace_log::trace(&format!("控件复制 ok len={chars}")),
+                Err(error) => {
+                    crate::utils::trace_log::trace(&format!("控件复制失败 len={chars}：{error}"))
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+                windui::platform::Clipboard.set_text(text);
+        }
+    }
+
+    fn get_image(&self) -> Option<windui::render::DecodedImage> {
+        windui::platform::Clipboard.get_image()
+    }
+
+    fn set_image(&self, img: &windui::render::DecodedImage) -> bool {
+        windui::platform::Clipboard.set_image(img)
+    }
+}
+
+/// 剪贴板被占用时的重试节奏：5 次、间隔 3/6/9/12 ms，最坏多花 30ms。
+///
+/// `OpenClipboard` 的争用窗口极短（对方 `EmptyClipboard` 到 `CloseClipboard` 之间），
+/// 几十毫秒足够让过去；再久就不该让用户等着了，直接报错更有用。
+#[cfg(windows)]
+fn open_clipboard_retry() -> bool {
+    for attempt in 0..5u64 {
+        // 不绑窗口句柄：`None` 即传 NULL，剪贴板不归某一台窗口所有，关掉本窗后内容仍在。
+        if unsafe { windows::Win32::System::DataExchange::OpenClipboard(None) }.is_ok() {
+            return true;
+        }
+        if attempt < 4 {
+            std::thread::sleep(std::time::Duration::from_millis(3 * (attempt + 1)));
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn win32_set_text(text: &str) -> Result<(), Error> {
+    use windows::Win32::Foundation::{GlobalFree, HANDLE};
+    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, SetClipboardData};
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows::Win32::System::Ole::CF_UNICODETEXT;
+
+    let failed = |stage: &'static str| Error::Failed {
+        stage,
+        message: windows::core::Error::from_thread().to_string(),
+    };
+
+    // 空串也要写：用户点了「复制空文本」，剪贴板就该变空，而不是留着上一次的内容。
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = wide.len() * 2;
+    // 先分配再开剪贴板：`OpenClipboard` 期间整台机器的剪贴板都被我们占着，
+    // 分配失败之类的小错没必要在它里面反复进出。
+    let memory = match unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) } {
+        Ok(memory) => memory,
+        Err(_) => return Err(failed("GlobalAlloc")),
+    };
+    unsafe {
+        let target = GlobalLock(memory) as *mut u16;
+        if target.is_null() {
+            let _ = GlobalFree(Some(memory));
+            return Err(failed("GlobalLock"));
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), target, wide.len());
+        let _ = GlobalUnlock(memory);
+
+        if !open_clipboard_retry() {
+            let _ = GlobalFree(Some(memory));
+            return Err(failed("OpenClipboard"));
+        }
+        // 清空失败不致命：紧随的 `SetClipboardData` 成功即由我们接管内容。
+        let _ = EmptyClipboard();
+        let delivered = SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(memory.0)));
+        let _ = CloseClipboard();
+        match delivered {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                // 失败才由我们回收：成功时它已经是剪贴板的内容。
+                let _ = GlobalFree(Some(memory));
+                Err(Error::Failed { stage: "SetClipboardData", message: error.to_string() })
+            }
+        }
     }
 }
 
@@ -755,3 +897,6 @@ mod tests {
         }
     }
 }
+
+
+
