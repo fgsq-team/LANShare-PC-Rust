@@ -356,6 +356,9 @@ impl<'a> Pump<'a> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Pixels {
     Rgba,
+    /// DXGI（Windows）与 PipeWire/gst（Linux）给的是 BGRA。macOS 的 ScreenCaptureKit /
+    /// xcap 只出 RGBA，那边没有这个分支，所以只在 macOS 上允许它空着。
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     Bgra,
 }
 
@@ -424,6 +427,10 @@ impl Mailbox {
     }
 
     /// 槽里还有没被取走的帧（编码侧落后了）。
+    ///
+    /// Windows 的桌面复制与 Linux 的 V4L2 相机靠它判断采集有没有跑到编码前面；
+    /// macOS 两路采集都由系统回调自己控节拍，用不上，所以只在那一边允许它空着。
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub(super) fn pending(&self) -> bool {
         self.slot.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }

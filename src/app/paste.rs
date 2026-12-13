@@ -34,6 +34,9 @@ use crate::utils::trace_log::trace;
 /// 有自己的机会——把窗口压到一次按键的时长（典型 50~120ms）之上、人的连按间隔之下。
 const SAME_PRESS: Duration = Duration::from_millis(250);
 /// 按键观察的轮询间隔：一次按键通常按 50ms 以上，16ms 足够不丢；空闲时两次系统调用。
+///
+/// 只有 Windows 的观察线程（[`watch_loop`]）在按这个节拍轮询，其余平台没有这条通路。
+#[cfg(windows)]
 const POLL: Duration = Duration::from_millis(16);
 
 /// 上一条路径真正发出去的时刻。
