@@ -524,7 +524,6 @@ pub struct Ui {
     pub access_detail: Signal<String>,
     pub items: Signal<Vec<ThreadRow>>,
     pub empty_title: Signal<String>,
-    pub empty_hint: Signal<String>,
     pub empty_visible: Signal<bool>,
     pub reveal: Signal<u64>,
     // —— 输入区 ——
@@ -637,7 +636,6 @@ impl Ui {
             access_detail: signal(String::new()),
             items: signal(Vec::new()),
             empty_title: signal(String::new()),
-            empty_hint: signal(String::new()),
             empty_visible: signal(false),
             reveal: signal(0u64),
             draft: signal(String::new()),
@@ -800,10 +798,6 @@ impl Ui {
                 put(self.head_detail, app.merged_head_detail());
                 put(self.empty_visible, rows.is_empty());
                 put(self.empty_title, "还没有消息".to_owned());
-                put(
-                    self.empty_hint,
-                    "发给所有在线设备的消息、以及任何设备发来的消息都会汇到这里；按 Ctrl+Enter 发送。".to_owned(),
-                );
                 put(self.items, rows);
                 put(self.reveal, app.reveal_key());
             }
@@ -815,7 +809,6 @@ impl Ui {
                     put(self.items, Vec::new());
                     put(self.empty_visible, true);
                     put(self.empty_title, "还没有选择设备".to_owned());
-                    put(self.empty_hint, "在左边点一台设备，也可以直接把文件或文件夹拖进窗口。".to_owned());
                 }
                 Some(conversation) => {
                     put(self.head_visible, true);
@@ -824,10 +817,6 @@ impl Ui {
                     put(self.items, thread_rows(app, conversation));
                     put(self.empty_visible, conversation.messages.is_empty());
                     put(self.empty_title, "还没有消息".to_owned());
-                    put(
-                        self.empty_hint,
-                        format!("给 {} 发一条消息或传一个文件试试，按 Ctrl+Enter 发送。", conversation.name()),
-                    );
                     put(self.reveal, app.reveal_key());
                 }
             },

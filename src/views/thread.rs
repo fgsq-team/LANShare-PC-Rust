@@ -426,14 +426,6 @@ fn empty_state(ui: &Ui, skin: Skin) -> Element {
                 .font_weight(600)
                 .fg_role(Role::Text),
         )
-        .child(
-            Element::label(ui.empty_hint)
-                .font_size(theme::FONT_BODY)
-                .fg_role(Role::TextMuted)
-                .line_height(1.5)
-                .text_align(Align::Center)
-                .max_width(420),
-        )
-        .child(caption("把文件或文件夹拖进窗口也能直接发送"))
+        .child(caption("可拖拽文件或文件夹发送"))
         .child(Element::flex_spacer())
 }

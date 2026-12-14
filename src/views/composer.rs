@@ -86,7 +86,7 @@ fn footer(ui: &Ui, tx: &Sender<Msg>) -> Element {
         .spacing(8)
         .cross(Align::Center)
         .child(
-            caption("Ctrl+Enter 发送 · Enter 换行 · 把文件或文件夹拖到窗口即可发送 · 气泡里的文字可以选中复制")
+            caption("Ctrl+Enter 发送 · Enter 换行")
                 .max_lines(2)
                 .weight(1.0),
         )

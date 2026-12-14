@@ -502,8 +502,6 @@ fn settings_body(ui: &Ui, tx: &Sender<Msg>) -> Element {
                     save_path_row(ui, tx),
                     field_text("设备名", ui.f_client_name, "局域网上显示的名字", false),
                     Element::checkbox("关闭主窗口时收进系统托盘（后台运行）", ui.f_hide_on_close).width_match(),
-                    caption("后台运行时仍能正常收发消息与文件，双击托盘图标可重新打开；关掉则点 × 直接退出，托盘里也不会再挂图标。这一项要重启程序才生效。")
-                        .width_match(),
                     section("网络"),
                     field_text("TCP 端口", ui.f_tcp, "5856", true),
                     field_text("UDP 端口", ui.f_udp, "4573", true),
