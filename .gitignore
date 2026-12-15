@@ -28,6 +28,18 @@ Cargo.lock
 
 # Sensitive or high-churn files
 .idea/
+fabric.properties
+
+# Editor-based Rest Client
+.idea/httpRequests
+
+# File-based project format
+*.iws
+
+# Android studio 3.1+ serialized cache file
+.idea/caches/build_file_checksums.ser
+.openidea
+.cargo
 
 # Gradle and Maven with auto-import
 # When using Gradle or Maven with auto-import, you should exclude module files,
@@ -42,14 +54,19 @@ Cargo.lock
 # *.iml
 # *.ipr
 
+# SonarLint plugin
+.idea/sonarlint/
+
+# Crashlytics plugin (for Android Studio and IntelliJ)
+com_crashlytics_export_strings.xml
+crashlytics.properties
+crashlytics-build.properties
+
 # CMake
 cmake-build-*/
 
 # Mongo Explorer plugin
 .idea/**/mongoSettings.xml
-
-# File-based project format
-*.iws
 
 # IntelliJ
 out/
@@ -62,20 +79,3 @@ atlassian-ide-plugin.xml
 
 # Cursive Clojure plugin
 .idea/replstate.xml
-
-# SonarLint plugin
-.idea/sonarlint/
-
-# Crashlytics plugin (for Android Studio and IntelliJ)
-com_crashlytics_export_strings.xml
-crashlytics.properties
-crashlytics-build.properties
-fabric.properties
-
-# Editor-based Rest Client
-.idea/httpRequests
-
-# Android studio 3.1+ serialized cache file
-.idea/caches/build_file_checksums.ser
-.openidea
-.cargo
