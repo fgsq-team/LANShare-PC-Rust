@@ -115,7 +115,7 @@ pub(super) fn read_frames(
         }
         match stdout.read_exact(&mut buf) {
             Ok(()) => {
-                mail.publish(Captured { width, height, raw: buf.clone(), pixels: Pixels::Bgra });
+                mail.publish(Captured { width, height, raw: Arc::new(buf.clone()), pixels: Pixels::Bgra });
                 count += 1;
             }
             Err(error) => {

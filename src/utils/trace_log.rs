@@ -4,7 +4,9 @@
 //! 没有控制台，`println!` 全丢——正是用户报「卡死且没日志」时最需要的东西。这里用
 //! `Config::dir()`（与 `message_v2.db` 同目录）落一个 `lanshare_trace.log`。
 //!
-//! 默认**关闭**、零开销：只有设了环境变量 `LANSHARE_TRACE`（任意非空值）才初始化并写盘。
+//! 默认**关闭**、零开销，开启方式两种之一：设环境变量 `LANSHARE_TRACE`（任意非空值），
+//! 或在数据目录放一个 [`switch_path`] 标记文件。标记文件是为了让「用户自己双击启动」的
+//! 那次也能留日志——双击不带环境变量，而这种问题恰恰只能在用户手上复现。
 //! 没开启时 [`trace`] 第一次判断就短路返回。同时 [`install_panic_hook`] 会把 panic 的
 //! message + backtrace 也写进同一个文件——即便界面在 release 下无声崩溃也能留下现场。
 
@@ -13,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-/// 是否开启 trace（进程启动时读一次环境变量，之后只读这个位）。
+/// 是否开启 trace（进程启动时读一次开关，之后只读这个位）。
 static ENABLED: AtomicBool = AtomicBool::new(false);
 /// 单调递增的序号行，便于在多线程交错日志里对齐先后。
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -27,12 +29,25 @@ pub fn path() -> std::path::PathBuf {
     crate::lanshare::config::Config::dir().join("lanshare_trace.log")
 }
 
-/// 若设了 `LANSHARE_TRACE` 就打开日志文件并记下开启位。重复调用无副作用。
+/// trace 标记文件：存在即在启动时打开日志，让不带环境变量的双击启动也留现场。
+/// 用完删掉即可——常开会一直往 [`path`] 追加，日志长得很勤。
+pub fn switch_path() -> std::path::PathBuf {
+    crate::lanshare::config::Config::dir().join("lanshare_trace.on")
+}
+
+fn switch_on() -> bool {
+    if std::env::var_os("LANSHARE_TRACE").filter(|v| !v.is_empty()).is_some() {
+        return true;
+    }
+    switch_path().exists()
+}
+
+/// 若开了 [`switch_on`] 就打开日志文件并记下开启位。重复调用无副作用。
 pub fn init() {
     if ENABLED.load(Ordering::Relaxed) {
         return;
     }
-    if std::env::var_os("LANSHARE_TRACE").filter(|v| !v.is_empty()).is_none() {
+    if !switch_on() {
         return;
     }
     let path = path();
@@ -51,6 +66,11 @@ pub fn init() {
         }
         Err(error) => eprintln!("LANSHARE_TRACE 已设但日志打开失败：{error}"),
     }
+}
+
+/// trace 是否开着。热路径用它先判断，省掉一次没用的 `format!`。
+pub fn is_enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
 }
 
 /// 写一行 trace。未开启时短路返回（几乎零开销）。

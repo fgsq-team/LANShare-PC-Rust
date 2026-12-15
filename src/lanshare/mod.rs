@@ -11,6 +11,7 @@ pub mod stream;
 pub mod walk;
 
 // 分层子模块：设备/协议管理与各版本收发
+pub mod cast;
 pub mod manager;
 pub mod version;
 
@@ -66,6 +67,14 @@ pub enum NetEvent {
     Finish { id: String, ok: bool, path: String },
     /// 网页客户端请求授权，UI 弹确认框（对应原版的 `websockets` 授权弹框）。
     WebGrant { token: String, ip: String },
+    /// 对端的 V5 直连投屏请求，UI 弹确认框；`key` 交回 [`cast::resolve`]。
+    CastOffer { key: u64, device: Device },
+    /// 本机发起的投屏有了结果：对方同意就带 `ok=true`（UI 按 `device` 找 `cast::outgoing_for`
+    /// 取句柄开投屏窗），被拒或连不上带回原因。
+    CastOpened { device: Device, ok: bool, error: String },
+    /// 本机在看的那台转屏了，画面比例和现有投屏窗反了：由主窗按新朝向重开一扇
+    /// （windui 改不了已开窗口的尺寸）。不开新窗也不会错，只是横画面挤在竖窗中间一条。
+    CastReshape { device: Device },
 }
 
 /// 挂起等待用户确认的接收上下文。
@@ -159,6 +168,8 @@ impl Engine {
     pub fn shutdown(&self) {
         // 先踢掉网页会话：那些线程正阻在 `read_frame` 上，不 shutdown 就 join 不回来
         crate::web::sessions::close_all();
+        // V5 直连投屏的两条会话也要收摊：推流线程阻在写/读上，不 shutdown 就退不回来
+        cast::stop_all();
         // 先告诉所有在线设备本机下线，再拆服务
         for device in self.devices() {
             let _ = udp::notice_offline(self, &device.ip);

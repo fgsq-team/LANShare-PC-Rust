@@ -113,6 +113,8 @@ fn md_template(name: &str) -> &'static str {
         "chat_bubble" => include_str!("../assets/md/chat_bubble.svg"),
         // 应用内「有人正在看你的屏幕 / 摄像头」横幅。
         "screen_share" => include_str!("../assets/md/screen_share.svg"),
+        // 「网页正在用你的鼠标键盘」：控制权横幅专用，和单纯看画面区分开。
+        "mouse" => include_str!("../assets/md/mouse.svg"),
         "videocam" => include_str!("../assets/md/videocam.svg"),
         "groups" => include_str!("../assets/md/groups.svg"),
         "done" => include_str!("../assets/md/done.svg"),
@@ -129,6 +131,14 @@ fn md_template(name: &str) -> &'static str {
         "save" => include_str!("../assets/md/save.svg"),
         "open_in_new" => include_str!("../assets/md/open_in_new.svg"),
         "fullscreen" => include_str!("../assets/md/fullscreen.svg"),
+        // 投屏窗底部那条安卓导航栏：桌面 / 最近任务。返回用现成的 `arrow_back`，
+        // 请求关键帧用现成的 `refresh`——三枚都得和各自动作对得上，别落到兜底圆点上。
+        "home" => include_str!("../assets/md/home.svg"),
+        "crop_square" => include_str!("../assets/md/crop_square.svg"),
+        // 声音按钮两枚：开着是 volume_up，静音换 volume_off。两态必须各自有图，
+        // 否则按下去看不出变化（未登记的图名只会安静画成同一个兜底圆点）。
+        "volume_up" => include_str!("../assets/md/volume_up.svg"),
+        "volume_off" => include_str!("../assets/md/volume_off.svg"),
         // 兜底：一个小实心圆点，让写错的图标名在画面上露个斑，而不是彻底看不见。
         _ => include_str!("../assets/md/unknown.svg"),
     }
@@ -345,6 +355,20 @@ mod tests {
         assert!(md_template("__no_such_icon__").contains("__FILL__"));
     }
 
+    /// 投屏窗那排按钮的图标必须各自命中一张真图：漏登记不会报错，只会安静地画成兜底
+    /// 圆点，三枚按钮长得一模一样才被发现（已经踩过一次）。
+    #[test]
+    fn cast_nav_icons_each_resolve_to_their_own_template() {
+        let fallback = md_template("__no_such_icon__");
+        let mut seen: Vec<&str> = Vec::new();
+        for name in ["home", "arrow_back", "crop_square", "refresh", "volume_up", "volume_off"] {
+            let svg = md_template(name);
+            assert_ne!(svg, fallback, "{name} 没登记，落到了兜底圆点");
+            assert!(!seen.contains(&svg), "{name} 与前面某枚共用同一张图");
+            seen.push(svg);
+        }
+    }
+
     /// 替换后不该再有任何占位符残留，且颜色要写成 SVG 认得的形式。
     #[test]
     fn recolored_svg_leaves_no_placeholder_behind() {
@@ -436,12 +460,14 @@ mod tests {
     /// 圆斑，肉眼当成「图标坏了」）；文件要真能当 svg 解析，着色后占位符也要替换干净。
     #[test]
     fn every_referenced_material_icon_resolves_to_a_real_path() {
-        const NAMES: [&str; 27] = [
+        const NAMES: [&str; 31] = [
             "search", "content_copy", "refresh", "dark_mode", "settings", "info", "qr_code",
             "more_vert", "mood", "warning", "close", "chat_bubble", "groups", "done", "done_all",
             "delete", "folder", "battery_charging_full", "arrow_back", "arrow_forward",
             "rotate_left", "rotate_right", "save", "open_in_new", "fullscreen",
             "screen_share", "videocam",
+            // 投屏窗那排按钮：漏登记只会安静地画成兜底圆点，光看代码发现不了。
+            "home", "crop_square", "volume_up", "volume_off",
         ];
         let fallback = md_template("__not_an_icon__");
         for name in NAMES {

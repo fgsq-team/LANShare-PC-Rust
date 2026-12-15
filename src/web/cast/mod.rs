@@ -8,8 +8,11 @@ pub mod access;
 #[cfg(windows)]
 pub mod dxgi;
 #[cfg(windows)]
+pub(crate) mod feed;
+#[cfg(windows)]
 pub mod mf;
 pub mod fmp4;
+pub mod input;
 pub mod manager;
 pub mod pipeline;
 pub mod scale;
@@ -19,6 +22,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::lanshare::Engine;
+use crate::utils::trace_log;
 use crate::web::server::{http, ws};
 
 use manager::Kind;
@@ -45,7 +49,10 @@ fn serve_channel(engine: &Arc<Engine>, request: &mut http::Request, kind: Kind) 
     while engine.is_running() && !client.is_closed() {
         let Ok(Some(frame)) = ws::read_frame(&request.conn) else { break };
         match frame.opcode {
-            ws::OP_TEXT => channel.on_command(engine, &client, &frame.payload),
+            ws::OP_TEXT => {
+                trace_command(kind, &frame.payload);
+                channel.on_command(engine, &client, &frame.payload)
+            }
             ws::OP_PING => {
                 let _ = ws::write_frame(&request.conn, ws::OP_PONG, &frame.payload);
             }
@@ -58,6 +65,33 @@ fn serve_channel(engine: &Arc<Engine>, request: &mut http::Request, kind: Kind) 
     }
     channel.remove_client(&client);
     Ok(())
+}
+
+/// 把网页发来的每条命令原样记一行。控制开不开、滚轮走 22 还是 23，第一件事都是确认
+/// 「这条帧到底有没有到 PC、带的什么参数」——没这条记录就只能靠猜。
+/// 17 的 `move` 有 60Hz、21 的抬键纯冗余、5 是心跳，都不记；17 的按下抬起交给 `input`
+/// 层按 phase 记，那边连键位号和坐标一起带上。
+fn trace_command(kind: Kind, payload: &[u8]) {
+    if !trace_log::is_enabled() {
+        return;
+    }
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(payload) else {
+        trace_log::trace(&format!("cast {kind:?} 收到非 JSON 帧 len={}", payload.len()));
+        return;
+    };
+    let Some(cmd) = value.get("cmd").and_then(serde_json::Value::as_i64) else {
+        return;
+    };
+    let phase = value.get("phase").and_then(serde_json::Value::as_str);
+    let noisy = cmd == manager::CMD_PING
+        || (cmd == manager::CMD_SCREEN_TOUCH && phase == Some("move"))
+        || (cmd == manager::CMD_SCREEN_KEY_EVENT
+            && value.get("type").and_then(serde_json::Value::as_str) == Some("up"));
+    if noisy {
+        return;
+    }
+    let text = String::from_utf8_lossy(payload);
+    trace_log::trace(&format!("cast {kind:?} 命令 {cmd} {}", text.chars().take(200).collect::<String>()));
 }
 
 #[cfg(test)]
@@ -177,6 +211,77 @@ mod tests {
         assert_eq!(opcode, ws::OP_TEXT);
         let status: Value = serde_json::from_slice(&payload).unwrap();
         assert_eq!(status["audio"], false, "能力不足时必须回 audio:false 纠正网页开关");
+
+        channel.remove_client(&handle);
+    }
+
+    /// 服务端这段时间里一帧都没发。控制开关没打开时，输入命令必须静默丢弃——
+    /// 回错误帧会把网页的状态机打断，回状态帧又会被当成「控制已开」。
+    ///
+    /// 超时的错误位分平台：非阻塞读到点是 `WouldBlock`，而 Windows 的 `SO_RCVTIMEO`
+    /// 到点报的是 `TimedOut`（WSAETIMEDOUT / 10060），两边都算「没东西来」。
+    fn quiet(stream: &mut TcpStream) -> bool {
+        if stream.set_read_timeout(Some(Duration::from_millis(300))).is_err() {
+            return false;
+        }
+        let mut byte = [0u8; 1];
+        let quiet = matches!(stream.read(&mut byte), Err(ref error)
+            if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        quiet
+    }
+
+    /// 状态帧要告诉网页三件事：本机吃哪种输入模型、现在有没有控制权、键盘走哪条通道。
+    /// 网页全靠这几个字段决定滚轮、右键、导航键的语义，缺一个就会拿手机那套去点电脑。
+    #[test]
+    fn the_status_frame_advertises_the_input_model() {
+        let (conn, mut client) = pair();
+        let channel = manager::for_test(Kind::Screen);
+        let handle = channel.add_client(conn);
+
+        let (_, payload) = frame(&mut client);
+        let status: Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(status["input"], serde_json::json!(manager::input_model()));
+        assert_eq!(status["control"], false);
+        assert_eq!(status["kb"], "none", "没开控制时不该宣称能打字");
+
+        channel.remove_client(&handle);
+    }
+
+    /// 「控制」是输入注入的总开关：没开就把命令静默丢掉，开了才认。
+    /// 不支持注入的平台上，开控制要回一条 `control:false` 把网页的按钮纠正回去。
+    #[test]
+    fn input_commands_are_dropped_until_control_is_granted() {
+        // 开控制会往全局访问队列排一条事件，和 access 的测试串行，否则两边都在数条数
+        let _guard = access::SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let _ = access::take();
+        let (conn, mut client) = pair();
+        let channel = manager::for_test(Kind::Screen);
+        let handle = channel.add_client(conn);
+        let _ = frame(&mut client);
+        let engine = std::sync::Arc::new(Engine::for_test(Config::default()));
+
+        // 没开控制：一条命令都不该换来状态
+        channel.on_command(&engine, &handle, br#"{"cmd":17,"phase":"begin","x":0.5,"y":0.5,"btn":0}"#);
+        channel.on_command(&engine, &handle, br#"{"cmd":17,"phase":"begin","x":0.5,"y":0.5,"btn":3}"#);
+        channel.on_command(&engine, &handle, br#"{"cmd":22,"x":0.5,"y":0.5,"dx":0,"dy":-0.14}"#);
+        channel.on_command(&engine, &handle, br#"{"cmd":23,"x":0.5,"y":0.5,"dx":0,"dy":-100}"#);
+        channel.on_command(&engine, &handle, r#"{"cmd":20,"text":"拼音"}"#.as_bytes());
+        assert!(quiet(&mut client), "控制没开时不该有任何回复");
+
+        channel.on_command(&engine, &handle, br#"{"cmd":15}"#);
+        let (_, payload) = frame(&mut client);
+        let status: Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(status["cmd"], 9);
+        let granted = manager::input_model() != "none";
+        assert_eq!(status["control"], granted, "开关要如实回给网页");
+        assert_eq!(status["kb"], if granted { "native" } else { "none" });
+
+        channel.on_command(&engine, &handle, br#"{"cmd":16}"#);
+        let (_, payload) = frame(&mut client);
+        let status: Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(status["control"], false);
+        assert_eq!(status["kb"], "none");
 
         channel.remove_client(&handle);
     }

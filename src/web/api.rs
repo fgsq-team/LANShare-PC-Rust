@@ -133,13 +133,25 @@ pub fn guard(engine: &Arc<Engine>, request: &http::Request, response: &mut http:
 
 // —— 静态资源 ——————————————————————————————————————————————
 
+/// 内嵌资源一律带 `Cache-Control: no-cache`：URL 固定而内容随 exe 变化，缓存下来就会出现
+/// 「服务端已更新，网页还在跑旧逻辑」这种查半天的假象。没有校验头时浏览器会直接重取，
+/// 单站局域网内几十 KB 的重复开销可以忽略。
+fn no_cache(response: &mut http::Response) {
+    response.header("Cache-Control", "no-cache");
+}
+
 /// `GET /`：主页。原版是 `writeFile(":/web/web/lanshare.html")`。
+///
+/// 内嵌资源跟着 exe 走，换一版 exe 内容就变了，但 URL 不变；不给缓存头的话浏览器可能
+/// 继续用内存里那份旧脚本，表现为「改了没生效」。所以一律 `no-cache`（每次来问一次）。
 fn index(_engine: &Arc<Engine>, request: &mut http::Request, response: &mut http::Response) -> Call {
+    no_cache(response);
     response.write(&request.conn, embed::INDEX_HTML)
 }
 
 /// `GET /favicon.ico`：原版直接拿应用图标当 favicon。
 fn favicon(_engine: &Arc<Engine>, request: &mut http::Request, response: &mut http::Response) -> Call {
+    no_cache(response);
     response.write_bytes(&request.conn, embed::FAVICON, "image/png")
 }
 
@@ -148,6 +160,7 @@ fn asset(_engine: &Arc<Engine>, request: &mut http::Request, response: &mut http
     match embed::lookup(&request.url) {
         Some(bytes) => {
             let kind = http::content_type_of(&request.url);
+            no_cache(response);
             response.write_bytes(&request.conn, bytes, &kind)
         }
         None => response.write_404(&request.conn),
@@ -162,7 +175,10 @@ fn drawable(_engine: &Arc<Engine>, request: &mut http::Request, response: &mut h
     let name = request.param("name").to_string();
     let key = format!("/drawable/{name}.png");
     match embed::lookup(&key) {
-        Some(bytes) => response.write_bytes(&request.conn, bytes, "image/png"),
+        Some(bytes) => {
+            no_cache(response);
+            response.write_bytes(&request.conn, bytes, "image/png")
+        }
         None => response.write_404(&request.conn),
     }
 }
@@ -217,6 +233,10 @@ fn init_config(engine: &Arc<Engine>, request: &mut http::Request, response: &mut
         // 配置里的空串在网页端是「跟随系统」，与 `sessions::push_theme` 的换算一致
         "theme": if config.theme.is_empty() { "follow_system" } else { config.theme.as_str() },
         "menus": web_menus(),
+        // 输入模型随菜单一起注册：网页只看这一个字段决定滚轮、右键、导航键怎么解释
+        // （安卓是 `"touch"`，PC 是 `"cursor"`，动不了的是 `"none"`），
+        // 不再靠 UA / 屏幕尺寸去猜对面是手机还是电脑。两端共用同一份网页就靠它分流。
+        "input": cast::manager::input_model(),
         "token": token,
         "pass": pass,
         "name": config.client_name,
@@ -762,6 +782,27 @@ mod tests {
         assert!(text.contains("follow_system") || text.contains("\"theme\""), "{text}");
         let events = engine.take_events(std::time::Duration::from_millis(50));
         assert!(events.iter().any(|event| matches!(event, NetEvent::WebGrant { .. })), "应当请求用户授权");
+    }
+
+    /// 输入模型要在 `/initConfig` 里就随菜单注册好：两端共用同一份网页，导航键、滚轮、
+    /// 右键的语义全靠这一个字段分流。少了它，网页只能退回触屏行为去点一台电脑。
+    #[test]
+    fn init_config_registers_the_input_model() {
+        let text = exchange(engine(), &request_line("POST", "/initConfig", "", "{}"));
+        let expected = format!("\"input\":\"{}\"", cast::manager::input_model());
+        assert!(text.contains(&expected), "响应要带输入模型 {expected}: {text}");
+        #[cfg(windows)]
+        assert_eq!(cast::manager::input_model(), "cursor", "Windows 上必须报告能注入光标键盘，否则网页会拿触屏那套去点电脑");
+    }
+
+    /// 内嵌资源的 URL 固定、内容随 exe 变，响应必须禁缓存：否则换了新版 exe，浏览器还在跑
+    /// 内存里的旧脚本，表现成「服务端明明更新了，网页行为一点没变」，能白查半天。
+    #[test]
+    fn embedded_assets_forbid_caching() {
+        for url in ["/", "/js/lanshareStream.js", "/js/lanshareCursor.js", "/css/lanshare.css", "/drawable?name=ic_win"] {
+            let text = exchange(engine(), &request_line("GET", url, "", ""));
+            assert!(text.contains("Cache-Control: no-cache"), "{url} 要带禁缓存头: {}", &text[..text.len().min(200)]);
+        }
     }
 
     /// 同意后令牌进库，`/checkPass` 才该放行。

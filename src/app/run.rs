@@ -20,8 +20,9 @@ use crate::app::{ChatApp, Msg, TICK};
 
 /// 拉起主窗口。`main.rs` 只调这一个函数。
 pub fn run() {
-    // 诊断先行：设了 LANSHARE_TRACE 就把后续关键路径写进数据目录的 lanshare_trace.log，
-    // 并挂 panic 钩子——release 无控制台时这是唯一能抓到「卡死现场」的入口。
+    // 诊断先行：设了 LANSHARE_TRACE 或在数据目录放了 lanshare_trace.on 标记文件，就把后续
+    // 关键路径写进数据目录的 lanshare_trace.log，并挂 panic 钩子——release 无控制台时这是
+    // 唯一能抓到「卡死现场」的入口。标记文件是为了双击启动（不带环境变量）的那次也留痕。
     crate::utils::trace_log::init();
     crate::utils::trace_log::install_panic_hook();
     crate::utils::trace_log::trace("run: start");
@@ -236,6 +237,8 @@ pub fn run() {
             pump.flush_notice(hidden);
             // 投屏/相机访问的横幅不看窗口显不显示：开着窗口也该知道有人在看屏幕。
             pump.flush_access();
+            // 直连投屏的会话边界（本机看对方）也在这儿排空：只有托盘能把话说给收进窗口的用户
+            pump.flush_cast();
         }
     };
     let on_theme = {

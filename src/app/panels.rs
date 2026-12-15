@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use crate::lanshare::device::Device;
 use crate::lanshare::walk::size_str;
 use crate::lanshare::ReceiveOffer;
 use crate::model::Conversation;
@@ -22,6 +23,36 @@ impl ChatApp {
     /// 排队最靠前的那条网页授权请求。
     pub fn pending_grant(&self) -> Option<(&str, &str)> {
         self.grants.first().map(|(token, ip)| (token.as_str(), ip.as_str()))
+    }
+
+    /// 排队最靠前的那条 V5 直连投屏请求：`(请求号, 设备)`。
+    pub fn pending_cast(&self) -> Option<(u64, &Device)> {
+        self.casts.first().map(|(key, device)| (*key, device))
+    }
+
+    /// 用户在投屏弹框里做了决定。拒绝也要走完 `cast::resolve`：那条连接正堵在
+    /// 对端等 `1102/1103`，不答复就只能靠 90 秒超时收尾。
+    pub(super) fn resolve_cast(&mut self, key: u64, accept: bool) {
+        crate::lanshare::cast::resolve(key, accept);
+        self.casts.retain(|(pending, _)| *pending != key);
+        self.notice = Some(if accept { "已同意对方的投屏请求".to_owned() } else { "已拒绝这次投屏请求".to_owned() });
+        self.touch();
+    }
+
+    /// 菜单里点「查看对方屏幕」：按会话号找回设备，交给 `cast` 在后台线程发起。
+    /// 发起要等对方点同意（最长一百来秒），所以这里只报「请求已发出」，
+    /// 真正的成/败由 `NetEvent::CastOpened` 回。
+    pub(super) fn dial_cast(&mut self, id: u64) -> Option<String> {
+        let Some(device) = self.find(id).map(|conversation| conversation.device.clone()) else {
+            return Some("找不到这台设备，请先刷新设备列表".to_owned());
+        };
+        if let Some(reason) = crate::lanshare::cast::refusal_for(&device) {
+            return Some(reason.to_owned());
+        }
+        crate::lanshare::cast::dial(&self.engine, device.clone());
+        self.notice = Some(format!("已向 {} 发起投屏请求，等对方同意", device.name));
+        self.touch();
+        None
     }
 
     /// 「网页二维码」对话框开着没。

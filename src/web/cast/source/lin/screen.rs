@@ -93,7 +93,7 @@ fn xcap_loop(mail: &Mailbox, stop: &Arc<AtomicBool>) -> Result<(), String> {
         match monitor.capture_image() {
             Ok(frame) => {
                 let (width, height) = (frame.width(), frame.height());
-                mail.publish(Captured { width, height, raw: frame.into_raw(), pixels: Pixels::Rgba });
+                mail.publish(Captured { width, height, raw: Arc::new(frame.into_raw()), pixels: Pixels::Rgba });
                 count += 1;
             }
             Err(_) => std::thread::sleep(Duration::from_millis(5)),

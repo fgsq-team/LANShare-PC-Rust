@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use super::crypto::dec_data;
 use super::device::Device;
-use super::proto::{FILE_TYPE_FOLDER, FS_AGREE, FS_MESSAGE, FS_SHARE_FILE};
+use super::proto::{FILE_TYPE_FOLDER, FS_AGREE, FS_MESSAGE, FS_SCREEN_SHARE, FS_SHARE_FILE};
 use super::stream::Conn;
 use super::walk::{TransferMeta, WireFile, avoid_duplication, join_relative};
 use super::{Engine, TransferInfo, receive_info};
@@ -33,6 +33,9 @@ pub fn handle_version(engine: &Arc<Engine>, conn: Conn, from: Device, resume: bo
             let meta = TransferMeta::parse(&json).ok_or_else(|| std::io::Error::other("fileTransferJson 解析失败"))?;
             engine.offer_receive(conn, from, enc_data, meta, resume);
         }
+        // V5 直连投屏：这条连接之后全部是投屏帧，不再走文件流的任何语义。
+        // 只有 V5 才有投屏（原版 `FileServerV5` 才认 1114），V4 连接发这个仍按未知命令断开。
+        FS_SCREEN_SHARE if resume => crate::lanshare::cast::offer(engine, conn, from)?,
         // FS_GET_NO_SYNC_MEDIA（媒体同步）属于阶段二
         _ => conn.shutdown(),
     }

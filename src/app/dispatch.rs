@@ -7,6 +7,8 @@ use crate::utils::pick;
 use crate::app::pump::Pump;
 use crate::app::update::Verdict;
 use crate::app::{ChatMode, Msg};
+use crate::lanshare::device::Device;
+use crate::lanshare::NetEvent;
 
 impl Pump {
     /// 一条消息的完整处理：改状态 → 对齐信号。
@@ -15,9 +17,24 @@ impl Pump {
         match message {
             Msg::Events(events) => {
                 crate::utils::trace_log::trace(&format!("dispatch Events: {}", events.len()));
-                let mut state = self.state.borrow_mut();
-                for event in events {
-                    state.on_event(event);
+                // 投屏连上之后要开窗，而开窗要 `EventCtx`：状态借用必须先结束。
+                // 一次事件批里可能连着好几台（同时看多台），每台一个窗。
+                let mut opened: Vec<Device> = Vec::new();
+                // 转屏重开也只走同一条路：主窗开完新窗，那个旧窗自己已经在上一拍关掉了
+                let mut reshaped: Vec<Device> = Vec::new();
+                {
+                    let mut state = self.state.borrow_mut();
+                    for event in events {
+                        match &event {
+                            NetEvent::CastOpened { device, ok: true, .. } => opened.push(device.clone()),
+                            NetEvent::CastReshape { device } => reshaped.push(device.clone()),
+                            _ => {}
+                        }
+                        state.on_event(event);
+                    }
+                }
+                for device in opened.iter().chain(reshaped.iter()) {
+                    crate::views::cast::open(ctx, device);
                 }
             }
             Msg::Select(id) => {
@@ -110,6 +127,12 @@ impl Pump {
             }
             Msg::Resolve { key, accept } => self.state.borrow_mut().resolve(key, accept),
             Msg::ResolveWebGrant { token, accept } => self.state.borrow_mut().resolve_grant(&token, accept),
+            Msg::ResolveCast { key, accept } => self.state.borrow_mut().resolve_cast(key, accept),
+            Msg::CastDevice(id) => {
+                if let Some(error) = self.state.borrow_mut().dial_cast(id) {
+                    ctx.toast_err(error);
+                }
+            }
             Msg::OpenQr => {
                 self.state.borrow_mut().open_qr();
                 self.spawn_v6_query();
@@ -197,11 +220,14 @@ impl Pump {
                 // 停在通道这一层：网页端会收到同一条 `stopped` 状态，播放器自己收摊，
                 // 与它在自己页面上点「停止投屏」完全等价。
                 let stopped = crate::web::cast::manager::stop_active();
-                crate::utils::trace_log::trace(&format!("dispatch StopCast: stopped={stopped}"));
-                if stopped == 0 {
+                // 横幅是两条链路共用的，所以这颗按钮也是两条一起停：
+                // 只掐网页那条会让人以为点了没效果。
+                let direct = crate::lanshare::cast::stop_incoming();
+                crate::utils::trace_log::trace(&format!("dispatch StopCast: stopped={stopped} direct={direct}"));
+                if stopped == 0 && !direct {
                     ctx.toast_err("现在没有正在进行的投屏或相机共享");
                 } else {
-                    ctx.toast_ok("已停止共享，网页端会立即断开");
+                    ctx.toast_ok("已停止共享，对方会立即断开");
                 }
             }
             Msg::Notice(text) => self.state.borrow_mut().set_notice(Some(text)),

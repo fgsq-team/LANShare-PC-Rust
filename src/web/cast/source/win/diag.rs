@@ -320,3 +320,110 @@ fn probe_mf_native_types() {
         }
     }
 }
+
+/// 实验：同一进程里对同一个输出开两次桌面复制，第二次会不会失败。
+/// 网页投屏和 V5 投手机各自 `Duplicator::new(0)`，若同进程只许一份，
+/// 后起的那条就会永久退回 xcap（30~40ms/帧），表现为投屏发顿。
+/// `cargo test --release --lib -- --ignored duplication_twice_in_one_process --nocapture`
+#[test]
+#[ignore]
+fn duplication_twice_in_one_process() {
+    let first = crate::web::cast::dxgi::Duplicator::new(0);
+    eprintln!("第一次: {:?}", first.as_ref().map(|d| d.size()).map_err(|e| e.to_string()));
+    let _keep = first.ok();
+    let second = crate::web::cast::dxgi::Duplicator::new(0);
+    eprintln!("第二次: {:?}", second.as_ref().map(|d| d.size()).map_err(|e| e.to_string()));
+    drop(_keep);
+    let third = crate::web::cast::dxgi::Duplicator::new(0);
+    eprintln!("释放后再开: {:?}", third.as_ref().map(|d| d.size()).map_err(|e| e.to_string()));
+}
+
+/// 实验：一个进程里同时挂两条采集路，验证 `feed` 的共享在**真实桌面复制**下成立。
+/// owner 走 `Duplicator::grab` 并 `publish`（对应网页投屏的 `dxgi_loop`），订阅侧只
+/// `take`/`claim`（对应 V5 的 `shared_step`）——手机不在场能量出「第二条会不会饿死」。
+/// `cargo test --release --lib -- --ignored shared_feed_carries_both_cast_paths --nocapture`
+#[test]
+#[ignore]
+fn shared_feed_carries_both_cast_paths() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use crate::web::cast::dxgi::Grabbed;
+    use crate::web::cast::feed::{Fed, Feed};
+
+    let owner = Feed::open(0);
+    assert!(owner.is_owner(), "第一条该自己抓");
+    let sub_feed = Feed::open(0);
+    assert!(!sub_feed.is_owner(), "第二条不该再建桌面复制");
+    assert!(!owner.solo() && !sub_feed.solo(), "两条会话都挂在同一块屏上");
+
+    let Ok(mut duplicator) = crate::web::cast::dxgi::Duplicator::new(0) else {
+        eprintln!("桌面复制不可用，跳过");
+        return;
+    };
+    let (w, h) = duplicator.size();
+    eprintln!("owner 桌面复制 {w}x{h}");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let subscriber = {
+        let feed = sub_feed.clone();
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let (mut got, mut bytes, mut worst) = (0u32, 0usize, 0.0f64);
+            let began = Instant::now();
+            let mut last = began;
+            while !stop.load(Ordering::Acquire) {
+                if let Some(frame) = feed.take() {
+                    bytes += frame.pixels.len();
+                    worst = worst.max(last.elapsed().as_secs_f64() * 1000.0);
+                    last = Instant::now();
+                    got += 1;
+                    continue;
+                }
+                if feed.claim() {
+                    eprintln!("订阅侧意外接管（owner 还活着）");
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            (got, bytes, worst, began.elapsed().as_secs_f64())
+        })
+    };
+
+    let began = Instant::now();
+    let (mut sent, mut bytes, mut idle, mut worst) = (0u32, 0usize, 0u32, 0.0f64);
+    while began.elapsed() < std::time::Duration::from_secs(6) {
+        let mark = Instant::now();
+        match duplicator.grab(16) {
+            Ok(Grabbed::Frame(frame)) => {
+                let pixels = Arc::new(frame.bgra);
+                bytes += pixels.len();
+                sent += 1;
+                owner.publish(Fed { width: frame.width, height: frame.height, pixels: Arc::clone(&pixels), bgra: true });
+            }
+            Ok(Grabbed::Idle) => {
+                idle += 1;
+                owner.heartbeat();
+            }
+            Ok(Grabbed::Lost) => {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                let Ok(next) = crate::web::cast::dxgi::Duplicator::new(0) else { break };
+                duplicator = next;
+            }
+            Err(error) => {
+                eprintln!("grab 失败：{error}");
+                break;
+            }
+        }
+        worst = worst.max(mark.elapsed().as_secs_f64() * 1000.0);
+    }
+    let secs = began.elapsed().as_secs_f64();
+    stop.store(true, Ordering::Release);
+    let (got, sub_bytes, sub_worst, sub_secs) = subscriber.join().unwrap();
+
+    eprintln!("owner: 发布 {sent} 帧 ({:.1} 帧/秒) 空转 {idle} 次 {:.1}MB 单轮最慢 {worst:.1}ms", sent as f64 / secs, bytes as f64 / 1048576.0);
+    eprintln!("订阅侧: 收到 {got} 帧 ({:.1} 帧/秒) {:.1}MB 最大间隔 {sub_worst:.1}ms", got as f64 / sub_secs, sub_bytes as f64 / 1048576.0);
+    if sent > 20 {
+        assert!(got >= sent - sent / 4, "订阅侧丢帧超过 1/4：owner {sent} / 订阅 {got}");
+    }
+}

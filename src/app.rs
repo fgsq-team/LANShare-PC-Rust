@@ -81,6 +81,9 @@ pub struct ChatApp {
     local: Vec<Device>,
     /// 等待用户确认的接收请求。
     offers: Vec<ReceiveOffer>,
+    /// 等待用户答复的 V5 直连投屏请求：`(请求号, 发起设备)`。一条一个弹框，答完就出队；
+    /// 请求号由 `cast` 侧发出，用户答复时要按号找回那条挂起的连接。
+    casts: Vec<(u64, Device)>,
     /// 等待用户授权的网页客户端：`(令牌, 来源 IP)`。同一个浏览器会话每 2 秒问一次
     /// `/checkPass`，但授权请求只在 `/initConfig` 时发一条，这里按令牌去重。
     grants: Vec<(String, String)>,

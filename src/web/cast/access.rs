@@ -28,10 +28,28 @@ pub struct Access {
     /// 通道本来就在推流，又接入了一台设备（刷新页面、第二个人打开）。
     /// 和「刚开始共享」分开写文案，否则同一条横幅会显得莫名其妙。
     pub rejoin: bool,
+    /// 这一条说的是「控制权」而不是「有没有人在看」：光在看屏幕和能手点本机是两回事，
+    /// 用户得分开感知。
+    pub control: bool,
+    /// 走的是 V5 直连投屏（对方的 LANShare 应用）而不是网页。两个方向的结束入口不同：
+    /// 网页在对方页面上点，直连在本机窗口顶部点，文案不能混着说。
+    pub direct: bool,
 }
 
 impl Access {
     pub fn title(&self) -> String {
+        if self.direct {
+            return match self.phase {
+                Phase::Started => "LANShare · 对方正在查看这台电脑".to_owned(),
+                Phase::Stopped => "LANShare · 直连投屏已结束".to_owned(),
+            };
+        }
+        if self.control {
+            return match self.phase {
+                Phase::Started => "LANShare · 网页正在控制这台电脑".to_owned(),
+                Phase::Stopped => "LANShare · 控制权已收回".to_owned(),
+            };
+        }
         match (self.kind, self.phase, self.rejoin) {
             (_, Phase::Stopped, _) => format!("LANShare · {}已停止", subject(self.kind)),
             (Kind::Screen, Phase::Started, false) => "LANShare · 正在共享屏幕".to_owned(),
@@ -42,6 +60,20 @@ impl Access {
 
     pub fn body(&self) -> String {
         let who = if self.peer.is_empty() { "一台设备".to_owned() } else { self.peer.clone() };
+        if self.direct {
+            return match self.phase {
+                Phase::Started => format!("{who} 正在通过 LANShare 查看并操作这台电脑，可点窗口顶部「停止共享」结束"),
+                Phase::Stopped => "对方已结束，你的屏幕不再被直连投屏查看".to_owned(),
+            };
+        }
+        if self.control {
+            return match self.phase {
+                Phase::Started => format!(
+                    "{who} 拿到了这台电脑的鼠标和键盘，可以在网页上点「控制：关」收回"
+                ),
+                Phase::Stopped => "网页已交还鼠标和键盘，只剩画面还在共享".to_owned(),
+            };
+        }
         match (self.kind, self.phase, self.rejoin) {
             (_, Phase::Stopped, _) => "网页端已结束，你的屏幕和摄像头不再被访问".to_owned(),
             (Kind::Screen, Phase::Started, false) => {
@@ -80,6 +112,11 @@ pub struct Banner {
 pub struct Active {
     pub screen: bool,
     pub camera: bool,
+    /// 网页此刻能不能动本机的鼠标键盘。只在 `screen` 为真时才可能为真。
+    pub control: bool,
+    /// 有一条 V5 直连投屏正在看本机（对方的 LANShare 应用，不是网页）。
+    /// 直连的同意即含控制，所以不用再单列控制位。
+    pub direct: bool,
     pub peer: String,
     /// 每报一次事件 +1；UI 侧据此判断「要不要重设托盘提示」，避免每拍都刷。
     pub version: u32,
@@ -89,11 +126,15 @@ impl Active {
     /// 托盘悬停提示；没有在看时返回 `None`，调用方恢复默认文案。
     pub fn tooltip(&self) -> Option<String> {
         let who = if self.peer.is_empty() { String::new() } else { format!("（{}）", self.peer) };
-        match (self.screen, self.camera) {
-            (false, false) => None,
-            (true, false) => Some(format!("LANShare · 正在共享屏幕{who}")),
-            (false, true) => Some(format!("LANShare · 摄像头正在被使用{who}")),
-            (true, true) => Some(format!("LANShare · 屏幕与摄像头正在被访问{who}")),
+        if self.direct {
+            return Some(format!("LANShare · 对方正在查看这台电脑{who}"));
+        }
+        match (self.screen, self.camera, self.control) {
+            (false, false, _) => None,
+            (_, _, true) => Some(format!("LANShare · 网页正在控制这台电脑{who}")),
+            (true, false, false) => Some(format!("LANShare · 正在共享屏幕{who}")),
+            (false, true, false) => Some(format!("LANShare · 摄像头正在被使用{who}")),
+            (true, true, false) => Some(format!("LANShare · 屏幕与摄像头正在被访问{who}")),
         }
     }
 
@@ -103,19 +144,32 @@ impl Active {
     /// 点掉横幅不等于没人看了，那是两回事。
     pub fn banner(&self) -> Option<Banner> {
         let who = if self.peer.is_empty() { "一台设备".to_owned() } else { self.peer.clone() };
-        match (self.screen, self.camera) {
-            (false, false) => None,
-            (true, false) => Some(Banner {
+        if self.direct {
+            return Some(Banner {
+                icon: "mouse",
+                title: "对方正在查看这台电脑".to_owned(),
+                detail: format!("{who} 正在通过 LANShare 查看并操作你的屏幕，可点右侧「停止共享」立即中断"),
+            });
+        }
+        match (self.screen, self.camera, self.control) {
+            (false, false, _) => None,
+            // 控制权只在投屏通道上有意义，但万一状态位不同步也优先报更高危的那一条
+            (_, _, true) => Some(Banner {
+                icon: "mouse",
+                title: "网页正在控制这台电脑".to_owned(),
+                detail: format!("{who} 正在用你的鼠标和键盘，可在网页上关「控制」或点右侧「停止共享」"),
+            }),
+            (true, false, false) => Some(Banner {
                 icon: "screen_share",
                 title: "正在共享屏幕".to_owned(),
                 detail: format!("{who} 正在查看你的屏幕，可点右侧「停止共享」立即中断"),
             }),
-            (false, true) => Some(Banner {
+            (false, true, false) => Some(Banner {
                 icon: "videocam",
                 title: "摄像头正在被使用".to_owned(),
                 detail: format!("{who} 正在使用你的摄像头，可点右侧「停止共享」立即中断"),
             }),
-            (true, true) => Some(Banner {
+            (true, true, false) => Some(Banner {
                 icon: "screen_share",
                 title: "屏幕和摄像头正在被访问".to_owned(),
                 detail: format!("{who} 正在同时查看你的屏幕和摄像头，可点右侧「停止共享」立即中断"),
@@ -130,7 +184,10 @@ struct State {
     active: Active,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { queue: Vec::new(), active: Active { screen: false, camera: false, peer: String::new(), version: 0 } });
+static STATE: Mutex<State> = Mutex::new(State {
+    queue: Vec::new(),
+    active: Active { screen: false, camera: false, control: false, direct: false, peer: String::new(), version: 0 },
+});
 
 /// 通道状态跨过「正在推流」边界时调一次。
 pub fn report(kind: Kind, phase: Phase, peer: &str, rejoin: bool) {
@@ -146,12 +203,68 @@ pub fn report(kind: Kind, phase: Phase, peer: &str, rejoin: bool) {
             }
         }
         Phase::Stopped => match kind {
-            Kind::Screen => state.active.screen = false,
+            // 屏幕共享结束，控制权自然一并没了：控制是挂在投屏通道上的。
+            Kind::Screen => {
+                state.active.screen = false;
+                state.active.control = false;
+            }
             Kind::Camera => state.active.camera = false,
         },
     }
     state.active.version = state.active.version.wrapping_add(1);
-    state.queue.push(Access { kind, phase, peer: peer.to_owned(), rejoin });
+    state.queue.push(Access { kind, phase, peer: peer.to_owned(), rejoin, control: false, direct: false });
+}
+
+/// 网页拿到 / 交还本机鼠标键盘时调一次。
+///
+/// 只在**真的跨边界**时排事件：`control` 状态位不变就直接返回，否则网页每次点「控制」
+/// 都会再弹一条横幅。开控制时报一条系统通知（这是「有人能动手」的一刻，值得打断一下），
+/// 交还时只更新横幅与托盘文案，不再弹通知——那是用户自己关的，再响一次很吵。
+pub fn report_control(on: bool, peer: &str) {
+    let mut state = STATE.lock().unwrap_or_else(|error| error.into_inner());
+    if state.active.control == on {
+        return;
+    }
+    state.active.control = on;
+    if on && !peer.is_empty() {
+        state.active.peer = peer.to_owned();
+    }
+    state.active.version = state.active.version.wrapping_add(1);
+    if !on {
+        return;
+    }
+    state.queue.push(Access {
+        kind: Kind::Screen,
+        phase: Phase::Started,
+        peer: peer.to_owned(),
+        rejoin: false,
+        control: true,
+        direct: false,
+    });
+}
+
+/// V5 直连投屏开始 / 结束时调一次：本机被对方的 LANShare 应用看着。
+///
+/// 与网页通道共用同一套横幅与托盘状态，这样「停止共享」那颗按钮是唯一的结束入口，
+/// 不必为直连再做一个并列的横幅。只在真的跨边界时排事件，理由同 [`report_control`]。
+pub fn report_direct(on: bool, peer: &str) {
+    let mut state = STATE.lock().unwrap_or_else(|error| error.into_inner());
+    if state.active.direct == on {
+        return;
+    }
+    state.active.direct = on;
+    if on && !peer.is_empty() {
+        state.active.peer = peer.to_owned();
+    }
+    state.active.version = state.active.version.wrapping_add(1);
+    state.queue.push(Access {
+        kind: Kind::Screen,
+        phase: if on { Phase::Started } else { Phase::Stopped },
+        peer: if on { peer.to_owned() } else { String::new() },
+        rejoin: false,
+        control: false,
+        direct: true,
+    });
 }
 
 /// 取走尚未上报给用户的事件（取走即清空）。
@@ -164,12 +277,17 @@ pub fn active() -> Active {
     STATE.lock().unwrap_or_else(|error| error.into_inner()).active.clone()
 }
 
+/// 事件队列是进程级单例，测试之间要串行，否则互相清队列。
+///
+/// 不只本模块用：任何会走到 `report` / `report_control` 的测试（比如 `manager` 的
+/// 控制开关）都得先拿它，不然一边在数队列条数、另一边刚排进去一条。
+#[cfg(test)]
+pub(crate) static SERIAL: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
+    use super::SERIAL;
     use super::*;
-
-    /// 全局单例，测试之间要串行，否则互相清队列。
-    static SERIAL: Mutex<()> = Mutex::new(());
 
     #[test]
     fn started_and_stopped_each_queue_an_event() {
@@ -199,8 +317,8 @@ mod tests {
     #[test]
     fn a_rejoin_reads_differently_from_the_first_start() {
         let _guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
-        let first = Access { kind: Kind::Screen, phase: Phase::Started, peer: "10.0.0.3".into(), rejoin: false };
-        let rejoin = Access { kind: Kind::Screen, phase: Phase::Started, peer: "10.0.0.9".into(), rejoin: true };
+        let first = Access { kind: Kind::Screen, phase: Phase::Started, peer: "10.0.0.3".into(), rejoin: false, control: false, direct: false };
+        let rejoin = Access { kind: Kind::Screen, phase: Phase::Started, peer: "10.0.0.9".into(), rejoin: true, control: false, direct: false };
         assert_ne!(first.title(), rejoin.title());
         assert!(rejoin.body().contains("10.0.0.9"));
     }
@@ -240,5 +358,70 @@ mod tests {
         let banner = both.banner().expect("两个都在看要挂横幅");
         assert!(banner.title.contains("屏幕和摄像头"));
         assert!(banner.detail.contains("10.0.0.3"));
+    }
+
+    /// 控制权的告警要和「只是在看」分开：能动鼠标键盘是更高一档的风险，
+    /// 文案必须说清是「控制」，并给出两个收回入口。
+    #[test]
+    fn controlling_reads_differently_from_just_watching() {
+        let watched = Active { screen: true, peer: "10.0.0.7".into(), ..Active::default() };
+        let driven = Active { screen: true, control: true, peer: "10.0.0.7".into(), ..Active::default() };
+        assert_ne!(watched.banner().unwrap().title, driven.banner().unwrap().title);
+        let banner = driven.banner().expect("控制中要挂横幅");
+        assert_eq!(banner.icon, "mouse");
+        assert!(banner.title.contains("控制"), "标题要说是控制：{}", banner.title);
+        assert!(banner.detail.contains("10.0.0.7"));
+        assert!(banner.detail.contains("控制") && banner.detail.contains("停止共享"), "两个收回入口都要提到：{}", banner.detail);
+        assert!(driven.tooltip().unwrap().contains("控制"));
+
+        let event = Access {
+            kind: Kind::Screen,
+            phase: Phase::Started,
+            peer: "10.0.0.7".into(),
+            rejoin: false,
+            control: true,
+            direct: false,
+        };
+        assert!(event.title().contains("控制这台电脑"));
+        assert!(event.body().contains("鼠标和键盘"));
+    }
+
+    /// 没跨边界就不该再排一条事件，否则网页反复点开关会把通知刷成一串。
+    #[test]
+    fn report_control_only_fires_on_the_edge() {
+        let _guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let _ = take();
+        report_control(true, "10.0.0.8");
+        report_control(true, "10.0.0.8");
+        assert_eq!(take().len(), 1, "重复开控制只该报一次");
+        report_control(false, "");
+        assert!(take().is_empty(), "交还控制权不弹通知，只更新横幅");
+        assert!(!active().control);
+    }
+
+    /// 直连投屏的文案要说清「是对方设备在看、结束入口在本机窗口顶部」——
+    /// 网页那套「在网页上点停止」放在这里就是误导。
+    #[test]
+    fn a_direct_session_reads_as_another_device() {
+        let _guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let _ = take();
+        report_direct(true, "Pixel");
+        report_direct(true, "Pixel");
+        let events = take();
+        assert_eq!(events.len(), 1, "重复开始只该报一次");
+        assert!(events[0].title().contains("这台电脑"));
+        assert!(events[0].body().contains("Pixel"));
+        assert!(events[0].body().contains("停止共享"));
+
+        let banner = active().banner().expect("被直连看着要挂横幅");
+        assert!(banner.detail.contains("Pixel"), "横幅要说是谁：{}", banner.detail);
+        assert!(active().tooltip().unwrap().contains("Pixel"));
+
+        report_direct(false, "");
+        let stopped = take();
+        assert_eq!(stopped.len(), 1, "结束也是一次边界");
+        assert!(stopped[0].title().contains("已结束"));
+        assert!(!active().direct, "结束位要落回 false");
+        assert!(!stopped[0].body().contains("Pixel"), "结束通知不必再说是谁：{}", stopped[0].body());
     }
 }

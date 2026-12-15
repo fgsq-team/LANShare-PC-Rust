@@ -6,6 +6,7 @@
 
 pub mod composer;
 pub mod bottom_probe;
+pub mod cast;
 pub mod dialogs;
 pub mod preview;
 pub mod scroll_probe;
@@ -24,7 +25,7 @@ use crate::theme;
 use crate::theme::Skin;
 use state::{Bubble, Chip, ConvRow, MenuAction, Ui};
 
-/// 根元素：左列表 + 右消息区，上面压九个对话框（接收确认、网页授权、网页二维码、自由复制、选设备发送、设置、清空所有消息、关于、更新提示），
+/// 根元素：左列表 + 右消息区，上面压十个对话框（接收确认、投屏确认、网页授权、网页二维码、自由复制、选设备发送、设置、清空所有消息、关于、更新提示），
 /// 整窗接收文件拖放。
 ///
 /// 对话框必须挂在 `stack` 里而不是 `row` 的子节点：`Element::dialog` 自带撑满的遮罩，
@@ -51,6 +52,7 @@ pub fn root(ui: &Ui, tx: &Sender<Msg>, skin: Skin) -> Element {
                 ),
         )
         .child(dialogs::offer(ui, tx))
+        .child(dialogs::cast_offer(ui, tx))
         .child(dialogs::grant(ui, tx))
         .child(dialogs::qr(ui, tx))
         .child(dialogs::free_copy(ui, tx))
@@ -188,6 +190,7 @@ pub fn conv_menu(row: &ConvRow, tx: &Sender<Msg>) -> Vec<MenuItem> {
     build_menu(&row.actions, tx, |action| match action {
         MenuAction::MarkRead => Msg::MarkRead(row.id),
         MenuAction::OpenConversation => Msg::Select(row.id),
+        MenuAction::CastView => Msg::CastDevice(row.id),
         MenuAction::ClearChat => Msg::ClearChat(row.id),
         other => Msg::Notice(format!("不支持的操作：{}", other.label())),
     })

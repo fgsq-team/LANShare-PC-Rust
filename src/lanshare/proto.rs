@@ -27,6 +27,8 @@ pub const FS_NOT_AGREE: i32 = 1103;
 pub const FS_ADD_DEVICE: i32 = 1104;
 pub const FS_MESSAGE: i32 = 1105;
 pub const FS_GET_NO_SYNC_MEDIA: i32 = 1106;
+/// V5 直连投屏请求（`LCmd.FS_SCREEN_SHARE`）：握手后紧跟一段请求 JSON，等本机同意。
+pub const FS_SCREEN_SHARE: i32 = 1114;
 
 /// 新版 TCP 首字段：-2 表示 V4，-3 表示 V5。
 pub const NEW_VERSION_4: i32 = -2;

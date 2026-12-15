@@ -70,6 +70,56 @@ fn press(label: &str, accept: bool, primary: bool, key: Signal<u64>, tx: &Sender
     })
 }
 
+/// V5 直连投屏确认：对方（另一台 LANShare）想看你这台电脑的屏幕。
+///
+/// 与文件接收框同样只给两个出口，按 ESC 不算答复——请求还挂在 `cast` 那边，
+/// 下一次同步会重新摆回来，90 秒没人点才由引擎自动拒绝。
+pub fn cast_offer(ui: &Ui, tx: &Sender<Msg>) -> Element {
+    let key = ui.cast_key;
+    Element::dialog(
+        ui.cast_open,
+        Element::col()
+            .width(460)
+            .padding(24)
+            .spacing(14)
+            .bg_role(Role::Surface)
+            .corner(theme::RADIUS_CARD * 2.0)
+            .child(
+                Element::label(ui.cast_title)
+                    .font_size(theme::FONT_TITLE)
+                    .font_weight(600)
+                    .fg_role(Role::Text)
+                    .width_match(),
+            )
+            .child(
+                Element::scroll()
+                    .width_match()
+                    .max_height(200)
+                    .child(Element::label(ui.cast_body).font_size(theme::FONT_META).fg_role(Role::TextSubtle).line_height(1.6)),
+            )
+            .child(
+                Element::row()
+                    .width_match()
+                    .spacing(8)
+                    .child(Element::flex_spacer())
+                    .child(cast_press("拒绝", false, false, key, tx))
+                    .child(cast_press("同意", true, true, key, tx)),
+            ),
+    )
+}
+
+/// 投屏框的「同意 / 拒绝」：带回的是 `cast` 的请求号，与文件接收的 `key` 两码事。
+fn cast_press(label: &str, accept: bool, primary: bool, key: Signal<u64>, tx: &Sender<Msg>) -> Element {
+    let sender = tx.clone();
+    let mut button = Element::button(label.to_owned()).height(38);
+    if !primary {
+        button = button.intent(Intent::Neutral);
+    }
+    button.on_click(move |_| {
+        let _ = sender.send(Msg::ResolveCast { key: key.get(), accept });
+    })
+}
+
 /// 网页客户端授权：对应原版 `LANShareWindow::newWebClient()`。默认「不同意」，
 /// 而且按 ESC 把遮罩收起来不算答案：那条请求还在队列里，下一次同步会重新摆回来。
 pub fn grant(ui: &Ui, tx: &Sender<Msg>) -> Element {

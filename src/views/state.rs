@@ -56,6 +56,8 @@ pub enum MenuAction {
     ClearAll,
     /// 打开会话（未读为 0 时的第一项）。
     OpenConversation,
+    /// 向这台设备发起 V5 直连投屏（本机看对方）。只对在线设备出现。
+    CastView,
     /// 重新枚举本机网卡。
     Refresh,
     /// 打开设置。
@@ -79,6 +81,7 @@ impl MenuAction {
             Self::ClearChat => "清空消息",
             Self::ClearAll => "清空所有消息",
             Self::OpenConversation => "打开会话",
+            Self::CastView => "查看对方屏幕",
             Self::Refresh => "重新枚举本机网卡",
             Self::Settings => "设置",
             Self::About => "关于",
@@ -99,6 +102,7 @@ impl MenuAction {
             Self::ClearChat => "delete",
             Self::ClearAll => "delete",
             Self::OpenConversation => "chat_bubble",
+            Self::CastView => "screen_share",
             Self::Refresh => "refresh",
             Self::Settings => "settings",
             Self::About => "info",
@@ -144,7 +148,8 @@ impl ConvRow {
             selected: app.mode() == ChatMode::PerDevice && app.selected() == Some(id),
             unread: conversation.unread,
             charging: conversation.charging(),
-            actions: vec![lead, MenuAction::ClearChat],
+            // 只对在线设备给这一项：离线设备拨过去只剩一句「连接对方失败」，不如不出现。
+            actions: if online { vec![lead, MenuAction::CastView, MenuAction::ClearChat] } else { vec![lead, MenuAction::ClearChat] },
         }
     }
 }
@@ -540,6 +545,12 @@ pub struct Ui {
     pub offer_body: Signal<String>,
     /// 待确认请求的键，「接收 / 拒绝」按钮要带回去。
     pub offer_key: Signal<u64>,
+    // —— V5 直连投屏确认 ——
+    pub cast_open: Signal<bool>,
+    pub cast_title: Signal<String>,
+    pub cast_body: Signal<String>,
+    /// 挂起的投屏请求号，「同意 / 拒绝」按钮要带回去。
+    pub cast_key: Signal<u64>,
     // —— 网页服务 ——
     /// 侧栏那个「开启网页功能」勾选框。改了立即落盘，不等保存设置。
     pub web_service: Signal<bool>,
@@ -649,6 +660,10 @@ impl Ui {
             offer_title: signal(String::new()),
             offer_body: signal(String::new()),
             offer_key: signal(0u64),
+            cast_open: signal(false),
+            cast_title: signal(String::new()),
+            cast_body: signal(String::new()),
+            cast_key: signal(0u64),
             web_service: signal(false),
             web_url: signal(String::new()),
             grant_open: signal(false),
@@ -711,6 +726,7 @@ impl Ui {
         self.sync_thread(app);
         self.sync_composer(app);
         self.sync_offer(app);
+        self.sync_cast(app);
         self.sync_web(app);
         self.sync_grant(app);
         self.sync_qr(app);
@@ -855,6 +871,27 @@ impl Ui {
         }
     }
 
+    /// 直连投屏确认框。文件接收确认还排着时先不弹，理由同 [`Ui::sync_grant`]：
+    /// 两个遮罩叠一起会把下面那框的按钮压到点不到。
+    pub fn sync_cast(&self, app: &ChatApp) {
+        match app.pending_cast() {
+            Some((key, device)) if app.pending_offer().is_none() => {
+                put(self.cast_key, key);
+                put(self.cast_title, format!("{} 想查看你的屏幕", device.name));
+                put(
+                    self.cast_body,
+                    format!(
+                        "对方（{}）会通过 LANShare 持续看到本机画面，并能用它的鼠标键盘操作这台电脑。\
+                         同意后窗口顶部会出现「正在共享」横幅，点右侧「停止共享」随时中断。",
+                        if device.ip.is_empty() { "地址未知".to_owned() } else { device.ip.clone() }
+                    ),
+                );
+                put(self.cast_open, true);
+            }
+            _ => put(self.cast_open, false),
+        }
+    }
+
     /// 侧栏那行网页入口：勾选框与地址。地址空串就是不显示，判断在 `ChatApp::web_url()` 里。
     pub fn sync_web(&self, app: &ChatApp) {
         put(self.web_service, app.settings().web_service);
@@ -865,7 +902,7 @@ impl Ui {
     /// 只会一个一个地问，两个遮罩叠在一起只会压得下面的按钮点不到。
     pub fn sync_grant(&self, app: &ChatApp) {
         match app.pending_grant() {
-            Some((token, ip)) if app.pending_offer().is_none() => {
+            Some((token, ip)) if app.pending_offer().is_none() && app.pending_cast().is_none() => {
                 put(self.grant_token, token.to_owned());
                 put(self.grant_body, format!("是否同意网页客户端：【{ip}】的访问请求？"));
                 put(self.grant_open, true);

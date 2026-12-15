@@ -33,6 +33,8 @@ pub static FILES: &[Entry] = &[
     Entry { path: "/js/jquery.min.js", bytes: include_bytes!("../../../assets/web/js/jquery.min.js") },
     Entry { path: "/js/lanshare.js", bytes: include_bytes!("../../../assets/web/js/lanshare.js") },
     Entry { path: "/js/lanshareChat.js", bytes: include_bytes!("../../../assets/web/js/lanshareChat.js") },
+    // 对端是电脑时的指针输入组件，和下面的触屏播放器一起按 `/initConfig` 的 input 模型选用
+    Entry { path: "/js/lanshareCursor.js", bytes: include_bytes!("../../../assets/web/js/lanshareCursor.js") },
     // 网页投屏 / 远程相机：与 Android 端共用同一套前端，逐字复制，不改动。
     Entry { path: "/js/lanshareStream.js", bytes: include_bytes!("../../../assets/web/js/lanshareStream.js") },
     Entry { path: "/js/lanshareScreen.js", bytes: include_bytes!("../../../assets/web/js/lanshareScreen.js") },

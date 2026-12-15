@@ -191,6 +191,26 @@ impl Pump {
         self.ui.set_access(&active);
     }
 
+    /// V5 直连投屏的会话边界播报。
+    ///
+    /// 只管「本机看对方」这一向：被对方看（`Incoming`）已经由 `access::report_direct`
+    /// 走网页那套横幅与通知，两条都报就会同一件事响两遍。
+    pub(super) fn flush_cast(&self) {
+        use crate::lanshare::cast::Direction;
+        for notice in crate::lanshare::cast::take_notices() {
+            if notice.direction != Direction::Outgoing {
+                continue;
+            }
+            let name = notice.device.name;
+            crate::utils::trace_log::trace(&format!("cast 本机看对方: {name} active={}", notice.active));
+            if notice.active {
+                self.tray.notify("LANShare · 正在查看对方屏幕", &format!("已连上 {name}，投屏窗在最前面"));
+            } else {
+                self.tray.notify("LANShare · 投屏已结束", &format!("{name} 的画面已经停止"));
+            }
+        }
+    }
+
     /// 心跳：只处理「信号里变了但状态机还不知道」的那部分。
     pub(super) fn tick(&self) {
         let today = model::day_key(model::now_ms());

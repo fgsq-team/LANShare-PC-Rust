@@ -1,6 +1,6 @@
 [package]
 name = "LANShare-RS"
-version = "2.1.1"
+version = "2.1.2"
 edition = "2024"
 
 # 库名得给一个：包名里的 `-` 会被 Cargo 换成 `_`，得到的 crate 名 `LANShare_RS`
@@ -24,7 +24,7 @@ name = "lanshare_rs"
 # 找不到或格式不对时 build.rs 直接让构建失败，不静默退回默认值——那种现象只是界面上
 # 「永远没更新」，不看二进制里的数根本查不出来。
 [package.metadata.lanshare]
-version-code = 2612002
+version-code = 2612003
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -42,6 +42,13 @@ sha1 = "0.11.0"
 base64 = "0.23.1"
 # 只要 SVG 渲染：二维码在界面里是矢量画的，顺带避免 qrcode 的 image 特性把依赖面撑大。
 qrcode = { version = "0.14.1", default-features = false, features = ["svg"] }
+
+# V5 直连投屏要放对方的声音：安卓被控端发的是 AAC-LC（48k / 立体声 / 128k，裸帧 + 独立
+# AudioSpecificConfig），本机既没有 AAC 解码也没有音频输出，只能自己补一对。
+# symphonia 只开 `aac` 一个特性——纯 Rust，不像 ffmpeg/minimp3 那样给三个平台各拉一套 C 依赖；
+# cpal 一个 API 覆盖 WASAPI / ALSA / CoreAudio，与本仓「采集与 UI 都尽量跨平台」的取向一致。
+symphonia = { version = "0.6", default-features = false, features = ["aac"] }
+cpal = "0.18"
 
 # 网页投屏 / 远程相机：编码流水线（pipeline）跨平台共用 openh264，从源码用 cc 构建，
 # 不需要系统装 FFmpeg。采集后端（DXGI / Media Foundation / mutter / V4L2）才按 platform
@@ -63,6 +70,8 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
     # Ctrl+V 发文件：焦点在草稿框时 windui 会把按键吞掉，只能自己看 VK 的按下沿。
     "Win32_UI_Input_KeyboardAndMouse",
+    # 手机「触摸映射」注入真触摸点（InitializeTouchInjection/InjectTouchInput），不产生鼠标箭头。
+    "Win32_UI_Input_Pointer",
     "Win32_NetworkManagement_IpHelper",
     "Win32_Networking_WinSock",
     "Win32_System_DataExchange",

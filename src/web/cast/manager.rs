@@ -7,6 +7,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -15,9 +16,17 @@ use crate::lanshare::Engine;
 use crate::web::server::ws;
 
 use super::access::{self, Phase};
+use super::input;
 use super::source;
 
 // —— 线协议常量（与 assets/web/js/WSCmd.js 一致）——
+
+/// 最后一位观众走后，采集再空转多久就收摊。
+///
+/// 不能立刻停：网页刷新（F5）是先断后连，那样每次刷新都退化成「重新起流」，画面黑一下。
+/// 但一直不停更糟——实测有位观众断开后采集满速跑了 7 分钟：白烧一个核，还占着这块屏
+/// 唯一的桌面复制会话，横幅也停在「正在共享屏幕」上不给撤。
+const AUDIENCE_GRACE: Duration = Duration::from_secs(8);
 
 pub const TYPE_VIDEO_INIT: u8 = 1;
 pub const TYPE_VIDEO_FRAGMENT: u8 = 2;
@@ -34,6 +43,19 @@ pub const CMD_CAMERA_STOP: i64 = 11;
 pub const CMD_CAMERA_STATUS: i64 = 12;
 pub const CMD_CAMERA_SWITCH: i64 = 13;
 pub const CMD_SCREEN_AUDIO: i64 = 14;
+pub const CMD_SCREEN_CONTROL_ENABLE: i64 = 15;
+pub const CMD_SCREEN_CONTROL_DISABLE: i64 = 16;
+pub const CMD_SCREEN_TOUCH: i64 = 17;
+#[allow(dead_code)] // 状态查询由服务端在连接与变更时主动推，网页不需要再问一次
+pub const CMD_SCREEN_CONTROL_STATUS: i64 = 18;
+#[allow(dead_code)] // 最近任务 / 主页 / 返回是安卓导航键，PC 端收到只忽略
+pub const CMD_SCREEN_KEY: i64 = 19;
+pub const CMD_SCREEN_TEXT: i64 = 20;
+pub const CMD_SCREEN_KEY_EVENT: i64 = 21;
+pub const CMD_SCREEN_SCROLL: i64 = 22;
+/// 原生滚轮：`dx`/`dy` 是网页上的 CSS 像素位移，不折算成滑动手势。
+/// 只有 `input="cursor"` 的网页会发（对端是电脑时），和 22 的区别只在单位语义。
+pub const CMD_SCREEN_WHEEL: i64 = 23;
 
 /// 每客户端队列上限：超过就直接清空，改为「只等下一个关键帧再续」。
 ///
@@ -95,6 +117,15 @@ impl Status {
 /// 其它平台不下发菜单。
 pub fn capture_supported() -> bool {
     cfg!(any(windows, target_os = "linux", target_os = "macos"))
+}
+
+/// 本机的输入模型，直接进 `/initConfig` 与状态帧：`"cursor"`（Windows，网页指针映射成
+/// 系统光标）、`"touch"` 由安卓端自己下发、`"none"` = 这台机器动不了。
+///
+/// 网页只看这一个字段决定滚轮、右键、多指、导航键的语义，不再拿 UA 或屏幕尺寸去猜对面
+/// 是什么设备——两端共用同一份网页，靠的就是它。
+pub fn input_model() -> &'static str {
+    input::model().unwrap_or("none")
 }
 
 // —————————————————————— 客户端队列 ——————————————————————
@@ -248,6 +279,9 @@ struct Inner {
     /// 上一次对外通报的状态是不是「正在推流」。只在跨过这个边界时报访问事件，
     /// 否则切前后摄像头、重建编码器都会重复弹横幅。
     announced: bool,
+    /// 网页是否已经拿到本机的鼠标键盘控制权（仅投屏通道有意义）。
+    /// 和安卓端一样是**通道级**开关：网页点「控制」才为真，关掉、断开、停止投屏都会落回假。
+    control: bool,
 }
 
 impl Inner {
@@ -268,6 +302,7 @@ impl Inner {
             generation: 0,
             stop: None,
             announced: false,
+            control: false,
         }
     }
 
@@ -276,6 +311,11 @@ impl Inner {
     /// 两条 WGC 会话互相抢资源，结果是两边都出不了帧。
     fn capturing(&self) -> bool {
         matches!(self.status, Status::Starting | Status::Streaming)
+    }
+
+    /// 是否该收摊：采集还挂在这一场上，且没有一个还活着的观众。
+    fn idle_sweep(&self, generation: u64) -> bool {
+        self.generation == generation && self.capturing() && !self.clients.iter().any(|entry| !entry.is_closed())
     }
 
     fn clear_stream(&mut self) {
@@ -388,6 +428,13 @@ impl Channel {
             if let Some(amime) = inner.amime {
                 body["amime"] = json!(amime);
             }
+            // 输入模型 + 当前是否已拿到控制权。网页端拿 `input` 决定鼠标滚轮、右键、
+            // 导航键怎么解释（安卓是 `"touch"`，PC 是 `"cursor"`），拿 `control` 决定
+            // 「控制」按钮显示成开还是关。`kb` 是键盘通道：开了控制就能发任意键，
+            // 和安卓那边 IME / 无障碍两条通道等效，网页端复用同一个徽标。
+            body["input"] = json!(input_model());
+            body["control"] = json!(inner.control);
+            body["kb"] = json!(if inner.control { "native" } else { "none" });
         }
         if let Status::Error(message) = &inner.status {
             body["message"] = json!(message);
@@ -438,10 +485,39 @@ impl Channel {
         client
     }
 
-    pub fn remove_client(&self, client: &Arc<Client>) {
+    pub fn remove_client(self: &Arc<Self>, client: &Arc<Client>) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.clients.retain(|entry| !Arc::ptr_eq(entry, client));
+        // 观众走光了就把控制权收回：网页在半途断开时不会补发抬键，鼠标键可能还留在
+        // 「按下」状态，不收尾的话本机后面每次点击都变成拖拽。
+        let empty = !inner.clients.iter().any(|entry| !entry.is_closed());
+        let generation = inner.generation;
+        let sweep = inner.idle_sweep(generation);
+        if empty {
+            self.end_control(&mut inner);
+            self.broadcast(&inner);
+        }
         client.close();
+        drop(inner);
+        // 采集还挂在这一场上就得安排收尾，否则它会永远空转下去
+        if sweep {
+            self.schedule_idle_stop(generation);
+        }
+    }
+
+    /// 延时检查「这一场是不是真没人看了」：宽限期到点仍没有观众、且期间没人重新起流，就停采集。
+    fn schedule_idle_stop(self: &Arc<Self>, generation: u64) {
+        let channel = Arc::clone(self);
+        let _ = std::thread::Builder::new()
+            .name(format!("lanshare-cast-grace-{}", self.kind.label()))
+            .spawn(move || {
+                std::thread::sleep(AUDIENCE_GRACE);
+                let sweep = channel.inner.lock().unwrap_or_else(|e| e.into_inner()).idle_sweep(generation);
+                if sweep {
+                    crate::utils::trace_log::trace(&format!("cast {} 观众走光，收摊停采集", channel.kind.label()));
+                    channel.request_stop();
+                }
+            });
     }
 
     /// 网页发来的文本帧。未知命令、以及不属于本通道的命令一律静默忽略，不断开连接。
@@ -455,6 +531,19 @@ impl Channel {
             CMD_SCREEN_AUDIO if self.kind == Kind::Screen => {
                 let on = value.get("on").and_then(Value::as_bool).unwrap_or(false);
                 self.request_audio(on);
+            }
+            CMD_SCREEN_CONTROL_ENABLE if self.kind == Kind::Screen => {
+                self.request_control(true, client.peer().unwrap_or_default())
+            }
+            CMD_SCREEN_CONTROL_DISABLE if self.kind == Kind::Screen => {
+                self.request_control(false, client.peer().unwrap_or_default())
+            }
+            // 输入注入只在「控制」开着的时候生效：网页点了开关、这条通道确认支持注入，
+            // 才允许它动本机的鼠标键盘。没开控制时这些命令和未知命令一样静默丢弃。
+            CMD_SCREEN_TOUCH | CMD_SCREEN_KEY | CMD_SCREEN_TEXT | CMD_SCREEN_KEY_EVENT
+            | CMD_SCREEN_SCROLL | CMD_SCREEN_WHEEL if self.kind == Kind::Screen && self.is_controlling() =>
+            {
+                input::on_command(cmd, &value);
             }
             CMD_CAMERA_START if self.kind == Kind::Camera => self.request_start(engine),
             CMD_CAMERA_STOP if self.kind == Kind::Camera => self.request_stop(),
@@ -498,6 +587,7 @@ impl Channel {
         }
         inner.generation = inner.generation.wrapping_add(1);
         inner.clear_stream();
+        self.end_control(&mut inner);
         inner.status = Status::Stopped;
         self.announce(&mut inner);
         self.broadcast(&inner);
@@ -535,6 +625,44 @@ impl Channel {
         inner.audio_init = None;
         let _ = on;
         self.broadcast(&inner);
+    }
+
+    /// 网页申请/交还本机的鼠标键盘控制权。
+    ///
+    /// 和 `request_audio` 同一个套路：这台机器做不到（`input::model()` 为 `None`）就
+    /// 直接把 `control:false` 回给网页纠正开关，不假装拿到了。关掉时先抬起还按着的
+    /// 鼠标键，否则网页在半途断开会把本机的左键留在「按下」状态——后面每一次点击
+    /// 都会变成拖拽。
+    fn request_control(&self, on: bool, peer: &str) {
+        let (active, flipped) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let previous = inner.control;
+            // 本机做不到就直接把 control 留在 false，网页端据此纠正「控制」按钮
+            inner.control = on && input::model().is_some();
+            self.broadcast(&inner);
+            (inner.control, inner.control != previous)
+        };
+        if !active {
+            input::release_all();
+        }
+        crate::utils::trace_log::trace(&format!("cast 控制开关: 请求={on} 生效={active} 对端={peer}"));
+        if flipped {
+            access::report_control(active, peer);
+        }
+    }
+
+    fn is_controlling(&self) -> bool {
+        self.kind == Kind::Screen && self.inner.lock().unwrap_or_else(|e| e.into_inner()).control
+    }
+
+    /// 交还控制权：投屏停止、采集出错、或最后一个观众离开时都要走一遍。
+    /// 本来就没在控制时是空操作，所以调用点可以写得宽松，不必先判状态。
+    fn end_control(&self, inner: &mut Inner) {
+        if !std::mem::replace(&mut inner.control, false) {
+            return;
+        }
+        input::release_all();
+        access::report_control(false, "");
     }
 
     fn next_generation(&self, inner: &mut Inner) -> (u64, Arc<AtomicBool>) {
@@ -630,6 +758,7 @@ impl Channel {
             stop.store(true, Ordering::Release);
         }
         inner.clear_stream();
+        self.end_control(&mut inner);
         inner.status = Status::Error(message);
         self.announce(&mut inner);
         self.broadcast(&inner);
@@ -650,6 +779,7 @@ impl Channel {
             stop.store(true, Ordering::Release);
         }
         inner.clear_stream();
+        self.end_control(&mut inner);
         inner.status = Status::Stopped;
         self.announce(&mut inner);
         self.broadcast(&inner);
@@ -716,6 +846,21 @@ mod tests {
 
         client.push_binary(TYPE_VIDEO_FRAGMENT, b"idr", true);
         assert!(!client.await_key.load(Ordering::Acquire));
+    }
+
+    /// 观众清零后必须安排收摊，但这条判据只认当前这一场：状态已停、或期间有人重新起流
+    /// （generation 变了）时都要转假，否则宽限线程会把刚起来的流掐掉。
+    #[test]
+    fn the_idle_sweep_only_arms_for_the_current_session() {
+        let channel = Channel::bare(Kind::Screen);
+        let mut inner = channel.inner.lock().unwrap();
+        let generation = inner.generation;
+        assert!(!inner.idle_sweep(generation), "没在采集时没什么可收的");
+        inner.status = Status::Streaming;
+        assert!(inner.idle_sweep(generation), "观众清零 + 采集还挂着 = 该收摊");
+        assert!(!inner.idle_sweep(generation + 1), "翻篇的那一场不该被停掉");
+        inner.status = Status::Stopped;
+        assert!(!inner.idle_sweep(generation), "已经停了就别再报一次");
     }
 
     #[test]

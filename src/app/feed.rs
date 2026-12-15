@@ -235,6 +235,32 @@ impl ChatApp {
                     self.touch();
                 }
             }
+            NetEvent::CastOffer { key, device } => {
+                self.ensure(&device);
+                if !self.casts.iter().any(|(pending, _)| *pending == key) {
+                    self.casts.push((key, device));
+                    self.touch();
+                }
+            }
+            NetEvent::CastOpened { device, ok, error } => {
+                // 发起是在后台线程走的（要等对方点同意），这里只落一条状态：
+                // 开窗口要 `EventCtx`，归分发器做（见 `Msg::Events`）。
+                crate::utils::trace_log::trace(&format!(
+                    "event CastOpened device={} ok={ok} error={error}",
+                    device.name
+                ));
+                self.notice = Some(if ok {
+                    format!("已连上 {}", device.name)
+                } else {
+                    format!("投屏失败：{error}")
+                });
+                self.touch();
+            }
+            NetEvent::CastReshape { device } => {
+                // 重开窗口归分发器做（那才有 `EventCtx`），这里只留一行痕。
+                // 不写 notice：为一次转屏弹一句提示太吵。
+                crate::utils::trace_log::trace(&format!("event CastReshape device={}", device.name));
+            }
             NetEvent::Start(info) => {
                 let conv = self.ensure(&info.device);
                 crate::utils::trace_log::trace(&format!("event Start id={} sending={} conv={conv}", info.id, info.sending));

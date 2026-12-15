@@ -68,6 +68,8 @@ pub enum Msg {
     /// 接受 / 拒绝网页客户端的访问请求。带令牌而不是带下标：队列会边弹边缩，
     /// 对话框节点又是早就建好的，按下标回去会答错人。
     ResolveWebGrant { token: String, accept: bool },
+    /// 接受 / 拒绝对方的 V5 直连投屏请求（按 `cast` 发的请求号回去）。
+    ResolveCast { key: u64, accept: bool },
     /// 打开「网页二维码」对话框。
     OpenQr,
     CloseQr,
@@ -110,6 +112,8 @@ pub enum Msg {
     Copy(String),
     /// 主机端一键停止投屏 / 相机（应用内「正在共享」横幅右侧那颗按钮）。
     StopCast,
+    /// 设备菜单里的「查看对方屏幕」：向这台设备发起 V5 直连投屏（`u64` 是会话号）。
+    CastDevice(u64),
     /// 顶部提示条。
     Notice(String),
     DismissNotice,

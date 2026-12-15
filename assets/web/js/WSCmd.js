@@ -12,3 +12,13 @@ const CAMERA_STOP = 11;
 const CAMERA_STATUS = 12;
 const CAMERA_SWITCH = 13;
 const SCREEN_AUDIO = 14;
+const SCREEN_CONTROL_ENABLE = 15;
+const SCREEN_CONTROL_DISABLE = 16;
+const SCREEN_TOUCH = 17;
+const SCREEN_CONTROL_STATUS = 18;
+const SCREEN_KEY = 19;
+const SCREEN_TEXT = 20;
+const SCREEN_KEY_EVENT = 21;
+const SCREEN_SCROLL = 22;
+// 原生滚轮（只在 cursor 模型下发出）：dx/dy 是 CSS 像素位移，不像 22 那样按屏高比例折算
+const SCREEN_WHEEL = 23;

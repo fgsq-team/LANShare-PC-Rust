@@ -45,6 +45,7 @@ impl ChatApp {
             devices,
             local,
             offers: Vec::new(),
+            casts: Vec::new(),
             grants: Vec::new(),
             sources: HashMap::new(),
             selected: None,

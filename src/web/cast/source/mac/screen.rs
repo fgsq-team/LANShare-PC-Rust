@@ -99,7 +99,7 @@ fn pump_frames(recorder: xcap::VideoRecorder, frames: Receiver<xcap::Frame>, mai
                 mail.publish(Captured {
                     width: frame.width,
                     height: frame.height,
-                    raw: frame.raw,
+                    raw: Arc::new(frame.raw),
                     pixels: Pixels::Rgba,
                 });
                 count += 1;
