@@ -46,6 +46,8 @@ pub enum MenuAction {
     FreeCopyText,
     /// 删除这条本地记录。
     Delete,
+    /// 删除这条记录连同本机那份文件。弹确认框，点「确认删除」才动手。
+    DeleteFile,
     /// 标为已读。
     MarkRead,
     /// 全部标为已读。
@@ -76,6 +78,7 @@ impl MenuAction {
             Self::CopyText => "复制文本",
             Self::FreeCopyText => "自由复制文本",
             Self::Delete => "删除",
+            Self::DeleteFile => "删除文件",
             Self::MarkRead => "标为已读",
             Self::MarkAll => "全部标为已读",
             Self::ClearChat => "清空消息",
@@ -97,6 +100,7 @@ impl MenuAction {
             Self::OpenPath => "folder",
             Self::CopyText | Self::FreeCopyText => "content_copy",
             Self::Delete => "delete",
+            Self::DeleteFile => "delete",
             Self::MarkRead => "done",
             Self::MarkAll => "done_all",
             Self::ClearChat => "delete",
@@ -345,6 +349,11 @@ impl Bubble {
                 list.push(MenuAction::CopyText);
                 list.push(MenuAction::FreeCopyText);
                 list.push(MenuAction::Delete);
+                // 「删除文件」要有本机路径可删。发出去的文件夹指向用户自己的目录，
+                // 递归删掉不可恢复，那种只给「删除」把消息撤走。
+                if !element.path.as_os_str().is_empty() && (!element.is_dir || element.received) {
+                    list.push(MenuAction::DeleteFile);
+                }
                 list
             }
             None => vec![MenuAction::CopyText, MenuAction::FreeCopyText, MenuAction::Delete],
@@ -585,6 +594,13 @@ pub struct Ui {
     pub settings_open: Signal<bool>,
     /// 「清空所有消息」确认框的开关。
     pub clear_all_open: Signal<bool>,
+    // —— 「删除文件」确认框 ——
+    pub delete_file_open: Signal<bool>,
+    /// 正文：文件名 + 完整路径 + 后果说明。打开时现算，节点只建一次。
+    pub delete_file_body: Signal<String>,
+    /// 确认时要删的那条气泡的界面 id。路径与协议 `fileId` 不带：确认那一刻按 id 现查，
+    /// 免得用户在框里停留时文件已被改名或搬走，拿着旧路径删错东西。
+    pub delete_file_id: Signal<u64>,
     /// 「关于」对话框的开关。与设置同样只活在界面层：内容全是静态的，状态机没得记。
     pub about_open: Signal<bool>,
     // —— 更新提示 ——
@@ -684,6 +700,9 @@ impl Ui {
             pick_rows: signal(Vec::new()),
             settings_open: signal(false),
             clear_all_open: signal(false),
+            delete_file_open: signal(false),
+            delete_file_body: signal(String::new()),
+            delete_file_id: signal(0u64),
             about_open: signal(false),
             update_open: signal(false),
             update_title: signal(String::new()),
@@ -1025,6 +1044,8 @@ mod tests {
     /// 菜单项与顺序对齐 C++ 版 `on_chatListWidget_customContextMenuRequested`：
     /// 打开/在文件夹打开（仅传完且有路径）→ 发送 → 复制文本/自由复制文本 → 删除；
     /// 进行中的传输用「取消传输」顶替打开与发送。
+    ///
+    /// 比 C++ 版多的「删除文件」排在「删除」之后，只在本机确有可删的那一份时出现。
     #[test]
     fn bubble_menu_matches_cpp_version() {
         let text = Bubble::of(&model::Message::text(Side::Peer, "你好", 0, false), "peer", 0);
@@ -1034,7 +1055,15 @@ mod tests {
         let done = Bubble::of(&file_message(true, Status::Finished, "C:/LANShare/报告.zip"), "peer", 0);
         assert_eq!(
             done.actions,
-            vec![MenuAction::Open, MenuAction::OpenPath, MenuAction::Resend, MenuAction::CopyText, MenuAction::FreeCopyText, MenuAction::Delete]
+            vec![
+                MenuAction::Open,
+                MenuAction::OpenPath,
+                MenuAction::Resend,
+                MenuAction::CopyText,
+                MenuAction::FreeCopyText,
+                MenuAction::Delete,
+                MenuAction::DeleteFile
+            ]
         );
         assert_eq!(done.text, "报告.zip", "文件气泡的复制文本取文件名（原版 displayText）");
 
@@ -1048,7 +1077,21 @@ mod tests {
         assert_eq!(
             no_path.actions,
             vec![MenuAction::Resend, MenuAction::CopyText, MenuAction::FreeCopyText, MenuAction::Delete],
-            "没有落盘路径时不给打开项"
+            "没有落盘路径时不给打开项，也不给删除文件"
         );
+
+        // 发出去的文件夹指向用户自己的目录：递归删不可恢复，这一档不给入口。
+        let mut sent_dir = file_message(true, Status::Finished, "C:/Users/me/Desktop/资料");
+        let element = sent_dir.file_mut().unwrap();
+        element.is_dir = true;
+        element.received = false;
+        let bubble = Bubble::of(&sent_dir, "peer", 0);
+        assert!(!bubble.actions.contains(&MenuAction::DeleteFile), "发出的文件夹只给「删除」撤消息: {:?}", bubble.actions);
+
+        // 收来的文件夹落在本机保存目录，删掉是本机自己的事，给入口。
+        let mut recv_dir = file_message(true, Status::Finished, "C:/LANShare/资料");
+        recv_dir.file_mut().unwrap().is_dir = true;
+        let bubble = Bubble::of(&recv_dir, "peer", 0);
+        assert!(bubble.actions.contains(&MenuAction::DeleteFile), "收来的文件夹给删除文件: {:?}", bubble.actions);
     }
 }

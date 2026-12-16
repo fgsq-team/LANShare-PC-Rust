@@ -536,6 +536,56 @@ fn clear_all_footer(tx: &Sender<Msg>) -> Element {
         )
 }
 
+/// 「删除文件」确认框：正文里写清要删掉的是哪个路径、会有什么后果。按 × 与 ESC
+/// 只收起面板，只有明确点「确认删除」才动磁盘。
+pub fn delete_file(ui: &Ui, tx: &Sender<Msg>) -> Element {
+    let close_tx = tx.clone();
+    Element::dialog_panel(
+        ui.delete_file_open,
+        "删除文件",
+        460,
+        move |_| {
+            let _ = close_tx.send(Msg::CloseDeleteFile);
+        },
+        Element::col()
+            .width_match()
+            .spacing(12)
+            .child(
+                Element::label(ui.delete_file_body)
+                    .font_size(theme::FONT_META)
+                    .fg_role(Role::TextSubtle)
+                    .line_height(1.6)
+                    .width_match(),
+            ),
+        delete_file_footer(tx),
+    )
+}
+
+fn delete_file_footer(tx: &Sender<Msg>) -> Element {
+    let cancel = tx.clone();
+    let confirm = tx.clone();
+    Element::row()
+        .width_match()
+        .spacing(8)
+        .child(Element::flex_spacer())
+        .child(
+            Element::button("取消")
+                .height(38)
+                .intent(Intent::Neutral)
+                .on_click(move |_| {
+                    let _ = cancel.send(Msg::CloseDeleteFile);
+                }),
+        )
+        .child(
+            Element::button("确认删除")
+                .height(38)
+                .intent(Intent::Danger)
+                .on_click(move |_| {
+                    let _ = confirm.send(Msg::ConfirmDeleteFile);
+                }),
+        )
+}
+
 /// 对话框正文：按组分节，整段可滚动。
 fn settings_body(ui: &Ui, tx: &Sender<Msg>) -> Element {
     Element::scroll()

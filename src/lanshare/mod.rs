@@ -833,6 +833,18 @@ impl Engine {
         }
     }
 
+    /// 软删单条历史记录（按协议 `fileId`）——「删除文件」连消息一起撤掉时要落库。
+    /// 只清内存的话，往上翻页或重启都会把那条已经找不到文件的记录拉回来。
+    pub fn remove_history(&self, file_id: &str) {
+        if file_id.is_empty() {
+            return;
+        }
+        let mut guard = self.history.lock().expect("历史库锁未被污染");
+        if let Some(db) = guard.as_mut() {
+            let _ = db.remove(file_id);
+        }
+    }
+
     /// 软删整个历史库——「清空所有消息」要连无主旧行一起清掉。
     pub fn clear_all_history(&self) {
         let mut guard = self.history.lock().expect("历史库锁未被污染");

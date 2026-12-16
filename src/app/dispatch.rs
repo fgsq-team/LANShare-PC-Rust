@@ -125,6 +125,39 @@ impl Pump {
                 self.state.borrow_mut().clear_all();
                 ctx.toast_ok("已清空所有消息");
             }
+            Msg::AskDeleteFile(id) => {
+                // 路径按 id 现查：菜单项建得早，文件可能在用户点开右键之前就被改名或移走。
+                let target = self.state.borrow().deletable(id);
+                match target {
+                    None => ctx.toast_err("这条消息没有可删除的本机文件"),
+                    Some(target) => {
+                        let what = if target.is_dir { "该文件夹及其中的全部内容" } else { "这个文件" };
+                        ui.delete_file_id.set(id);
+                        ui.delete_file_body.set(format!(
+                            "{}\n{}\n\n删除后{what}会从本机消失，无法恢复；这条消息也一并删掉。\
+                             只影响本机，对方设备上的那份不受影响。",
+                            target.name,
+                            target.path.display(),
+                        ));
+                        ui.delete_file_open.set(true);
+                    }
+                }
+            }
+            Msg::CloseDeleteFile => ui.delete_file_open.set(false),
+            Msg::ConfirmDeleteFile => {
+                let id = ui.delete_file_id.get();
+                ui.delete_file_open.set(false);
+                // 框开着的那段时间里这条消息可能已被清空会话带走，也可能文件已不在，
+                // 所以确认时重新按 id 取一次，取不到就说实话。
+                let target = self.state.borrow().deletable(id);
+                match target {
+                    None => ctx.toast_err("这条消息已经不在了"),
+                    Some(target) => match self.state.borrow_mut().delete_message_with_file(&target, id) {
+                        Ok(()) => ctx.toast_ok("已删除文件与消息"),
+                        Err(error) => ctx.toast_err(error),
+                    },
+                }
+            }
             Msg::Resolve { key, accept } => self.state.borrow_mut().resolve(key, accept),
             Msg::ResolveWebGrant { token, accept } => self.state.borrow_mut().resolve_grant(&token, accept),
             Msg::ResolveCast { key, accept } => self.state.borrow_mut().resolve_cast(key, accept),

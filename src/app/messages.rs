@@ -1,8 +1,19 @@
 //! 气泡的本地操作：删除、标已读、清空会话（合并流里的副本一并撤掉）。
 
+use std::path::PathBuf;
+
 use crate::model::{self, Message, Status};
 
 use crate::app::{ChatApp, ChatMode};
+
+/// 一条文件消息在本机的落盘信息，供「删除文件」确认框与删除动作共用。
+pub(super) struct Deletable {
+    /// 协议 `fileId`：历史库按它软删记录。
+    pub file_id: String,
+    pub path: PathBuf,
+    pub name: String,
+    pub is_dir: bool,
+}
 
 impl ChatApp {
     pub(super) fn delete_message(&mut self, id: u64) {
@@ -36,6 +47,43 @@ impl ChatApp {
             },
             _ => false,
         }
+    }
+
+    /// 「删除文件」要动的那一份本机文件。字段是从气泡里现查出来的快照，
+    /// 只在确认那一刻取一次，不做缓存。
+    pub(super) fn deletable(&self, id: u64) -> Option<Deletable> {
+        let element = self.all_messages().find(|message| message.id == id)?.file()?;
+        if element.path.as_os_str().is_empty() || (element.is_dir && !element.received) {
+            return None;
+        }
+        Some(Deletable {
+            file_id: element.id.clone(),
+            path: element.path.clone(),
+            name: element.name.clone(),
+            is_dir: element.is_dir,
+        })
+    }
+
+    /// 删除本机文件与这条消息。
+    ///
+    /// 顺序是**先删文件、后撤记录**：文件被占用或没权限时把消息留着，用户看得见那条记录
+    /// 才知道要去处理什么；反过来只剩一个点开打不开的坏气泡，反而像是程序把东西弄丢了。
+    /// 文件已经不在了算成功——那正是想要的状态，顺带把失联的历史记录一起撤掉。
+    pub(super) fn delete_message_with_file(&mut self, target: &Deletable, id: u64) -> Result<(), String> {
+        let error = if target.is_dir {
+            std::fs::remove_dir_all(&target.path).err()
+        } else {
+            match std::fs::remove_file(&target.path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                other => other.err(),
+            }
+        };
+        if let Some(error) = error {
+            return Err(format!("删除失败：{error}"));
+        }
+        self.engine.remove_history(&target.file_id);
+        self.delete_message(id);
+        Ok(())
     }
 
     pub(super) fn mark_read(&mut self, id: u64) {
@@ -242,5 +290,109 @@ mod tests {
         let rows = crate::views::state::merged_rows(&app);
         let targets: Vec<Option<u64>> = rows.iter().map(|row| row.bubble.target).collect();
         assert_eq!(targets, [Some(a), None, None, None], "只有收到的、且那台会话还在的行才带得上会话号: {targets:?}");
+    }
+
+    /// 每个用例一个临时目录：并行跑的两个测试不能共用，否则收尾清理会互相删掉对方的文件。
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("lanshare-delete-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 装一条「已落盘的收来的单文件」气泡，返回界面 id。`from_entry` 里 `is_dir` 恒为 false，
+    /// 文件夹那一档要在调用处用 `file_mut` 改。
+    fn file_bubble(app: &mut ChatApp, conv: u64, path: &PathBuf) -> u64 {
+        let entry = crate::lanshare::db::Entry {
+            id: "file-1".to_owned(),
+            kind: crate::lanshare::db::TYPE_FILE,
+            is_file: true,
+            message: path.file_name().unwrap().to_string_lossy().into_owned(),
+            file_path: path.to_string_lossy().into_owned(),
+            completed: true,
+            progress: 100,
+            received: true,
+            time_stamp: 1,
+            ..Default::default()
+        };
+        app.merged_loaded = true;
+        app.attach(conv, Message::from_entry(&entry), false);
+        app.find(conv).unwrap().messages[0].id
+    }
+
+    /// 「删除文件」的顺序是先动磁盘、后撤记录，两边（会话窗口与合并流副本）一起没。
+    #[test]
+    fn delete_file_removes_the_local_copy_and_both_bubbles() {
+        let dir = temp_dir("ok");
+        let path = dir.join("报告.txt");
+        std::fs::write(&path, b"x").unwrap();
+        let mut app = app_for_test();
+        let a = app.ensure(&peer("uuid-a", "10.0.0.9"));
+        let id = file_bubble(&mut app, a, &path);
+
+        let target = app.deletable(id).expect("落盘的单文件该给出删除入口");
+        app.delete_message_with_file(&target, id).unwrap();
+
+        assert!(!path.exists(), "本机那份文件要真的被删掉");
+        assert!(app.find(a).unwrap().messages.is_empty(), "会话窗口里的气泡要撤走");
+        assert!(app.merged.is_empty(), "合并流里那份副本要一起撤走");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 文件删不掉时保留消息：反过来的话用户只剩一个点开打不开的坏气泡，
+    /// 看上去像程序把东西弄丢了，也就不知道要去处理什么。
+    #[test]
+    fn delete_file_keeps_the_bubble_when_the_disk_delete_fails() {
+        let dir = temp_dir("fail");
+        let mut app = app_for_test();
+        let a = app.ensure(&peer("uuid-a", "10.0.0.9"));
+        // 路径指向一个目录、但按单文件删：`remove_file` 在 Windows 与 Unix 上都会失败。
+        let id = file_bubble(&mut app, a, &dir);
+        let target = app.deletable(id).expect("有路径就该给出删除入口");
+
+        let error = app.delete_message_with_file(&target, id).unwrap_err();
+        assert!(error.starts_with("删除失败："), "要如实报出失败原因: {error}");
+        assert_eq!(app.find(a).unwrap().messages.len(), 1, "删不掉就不该把消息撤走");
+        assert_eq!(app.merged.len(), 1, "合并流那份也留着");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 文件已经不在了算成功：那正是想要的状态，顺带把失联的历史记录撤掉。
+    #[test]
+    fn delete_file_still_purges_a_record_whose_file_is_already_gone() {
+        let dir = temp_dir("gone");
+        let path = dir.join("已移走.txt");
+        let mut app = app_for_test();
+        let a = app.ensure(&peer("uuid-a", "10.0.0.9"));
+        let id = file_bubble(&mut app, a, &path);
+        let target = app.deletable(id).unwrap();
+
+        app.delete_message_with_file(&target, id).unwrap();
+
+        assert!(app.find(a).unwrap().messages.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 发出去的文件夹指向用户自己的目录：递归删不可恢复，这一档只给「删除」把消息撤走。
+    #[test]
+    fn delete_file_is_offered_only_for_received_folders() {
+        let dir = temp_dir("folder");
+        let mut app = app_for_test();
+        let a = app.ensure(&peer("uuid-a", "10.0.0.9"));
+        let id = file_bubble(&mut app, a, &dir);
+        // `deletable` 按界面 id 现查，会话与合并流是两份副本；改归属字段时要两边一起改，
+        // 否则查到的可能是没改过的那一份。这里只关心会话那一份，把副本撤掉更直白。
+        app.merged.clear();
+        {
+            let message = app.find_mut(a).unwrap().messages.first_mut().unwrap();
+            let element = message.file_mut().unwrap();
+            element.is_dir = true;
+            element.received = false;
+        }
+        assert!(app.deletable(id).is_none(), "发出端的文件夹不该给删除文件入口");
+
+        app.find_mut(a).unwrap().messages.first_mut().unwrap().file_mut().unwrap().received = true;
+        assert!(app.deletable(id).is_some(), "收来的文件夹落在本机保存目录，可以给");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

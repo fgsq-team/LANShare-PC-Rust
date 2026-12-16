@@ -59,6 +59,7 @@ pub fn root(ui: &Ui, tx: &Sender<Msg>, skin: Skin) -> Element {
         .child(dialogs::picker(ui, tx, skin))
         .child(dialogs::settings(ui, tx))
         .child(dialogs::clear_all(ui, tx))
+        .child(dialogs::delete_file(ui, tx))
         .child(dialogs::about(ui, tx))
         .child(dialogs::update(ui, tx))
         .on_drop_files(move |ctx, paths| {
@@ -272,6 +273,7 @@ pub fn bubble_menu(bubble: &Bubble, tx: &Sender<Msg>) -> Vec<MenuItem> {
             MenuAction::CopyText => Msg::Copy(bubble.text.clone()),
             MenuAction::FreeCopyText => Msg::FreeCopyText(bubble.text.clone()),
             MenuAction::Delete => Msg::DeleteMessage(bubble.id),
+            MenuAction::DeleteFile => Msg::AskDeleteFile(bubble.id),
             other => Msg::Notice(format!("不支持的操作：{}", other.label())),
         }
     })

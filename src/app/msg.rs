@@ -51,6 +51,13 @@ pub enum Msg {
     PreviewImage(PathBuf),
     /// 删除一条本地气泡。
     DeleteMessage(u64),
+    /// 打开「删除文件」确认框。只带气泡 id：落盘路径与协议 `fileId` 由状态机现查，
+    /// 免得菜单项建好之后文件被别处改名或搬走，确认时按旧路径删错东西。
+    AskDeleteFile(u64),
+    /// 关掉「删除文件」确认框，一个字节都不动。
+    CloseDeleteFile,
+    /// 确认删除：本机那份文件与这条消息一起删掉。只动本机，对方设备上的不受影响。
+    ConfirmDeleteFile,
     /// 某个会话标为已读。
     MarkRead(u64),
     /// 全部会话标为已读。
