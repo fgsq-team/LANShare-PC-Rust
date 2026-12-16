@@ -9,6 +9,7 @@ use crate::app::update::Verdict;
 use crate::app::{ChatMode, Msg};
 use crate::lanshare::device::Device;
 use crate::lanshare::NetEvent;
+use crate::web::cast::access;
 
 impl Pump {
     /// 一条消息的完整处理：改状态 → 对齐信号。
@@ -249,6 +250,17 @@ impl Pump {
             Msg::Copy(text) => {
                 copy_text(ctx, &text);
             }
+            Msg::OpenAccessDetail => {
+                // 明细按点开这一刻现算：横幅那份是上一次状态边界时算的，留着只会越看越旧
+                let lines = access::active().detail();
+                ui.access_body.set(if lines.is_empty() {
+                    "现在没有设备在访问这台电脑。".to_owned()
+                } else {
+                    lines.join("\n")
+                });
+                ui.access_open.set(true);
+            }
+            Msg::CloseAccessDetail => ui.access_open.set(false),
             Msg::StopCast => {
                 // 停在通道这一层：网页端会收到同一条 `stopped` 状态，播放器自己收摊，
                 // 与它在自己页面上点「停止投屏」完全等价。

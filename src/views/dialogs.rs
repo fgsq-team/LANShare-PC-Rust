@@ -1,4 +1,4 @@
-//! 对话框：接收确认、网页授权、二维码、自由复制、选设备发送、设置、清空所有消息、关于与更新提示。
+//! 对话框：接收确认、网页授权、二维码、自由复制、选设备发送、设置、清空所有消息、访问明细、关于与更新提示。
 //!
 //! 这些都挂在根元素的 `stack` 上：[`Element::dialog`] 的遮罩是撑满整窗的，
 //! 放进线性容器会跟着挤一排的位置。面板必须自带底色，否则空白处会穿透遮罩。
@@ -532,6 +532,48 @@ fn clear_all_footer(tx: &Sender<Msg>) -> Element {
                 .intent(Intent::Danger)
                 .on_click(move |_| {
                     let _ = confirm.send(Msg::ConfirmClearAll);
+                }),
+        )
+}
+
+/// 点访问横幅展开的「是谁在这台电脑上」：一条通道一行，写清是谁、走的网页还是直连、
+/// 已经持续多久。这里是纯只读，唯一的动作出口仍是横幅右侧那颗「停止共享」——
+/// 框里再放一颗停止按钮，等于给同一个决定做两套入口，反而说不清哪颗才是真的。
+pub fn access_detail(ui: &Ui, tx: &Sender<Msg>) -> Element {
+    let close_tx = tx.clone();
+    Element::dialog_panel(
+        ui.access_open,
+        "谁在访问这台电脑",
+        460,
+        move |_| {
+            let _ = close_tx.send(Msg::CloseAccessDetail);
+        },
+        Element::col()
+            .width_match()
+            .spacing(12)
+            .child(
+                Element::label(ui.access_body)
+                    .font_size(theme::FONT_META)
+                    .fg_role(Role::TextSubtle)
+                    .line_height(1.7)
+                    .width_match(),
+            )
+            .child(caption("不想继续被访问：点横幅右侧「停止共享」立即断掉所有通道。")),
+        access_detail_footer(tx),
+    )
+}
+
+fn access_detail_footer(tx: &Sender<Msg>) -> Element {
+    let close = tx.clone();
+    Element::row()
+        .width_match()
+        .spacing(8)
+        .child(Element::flex_spacer())
+        .child(
+            Element::button("关闭")
+                .height(38)
+                .on_click(move |_| {
+                    let _ = close.send(Msg::CloseAccessDetail);
                 }),
         )
 }

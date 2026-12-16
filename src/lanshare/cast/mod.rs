@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use super::device::Device;
+use super::device::{Device, MODE_UNKNOWN};
 use super::stream::Conn;
 use super::Engine;
 use crate::utils::trace_log;
@@ -208,16 +208,18 @@ pub(super) fn finish_incoming(session: &Arc<target::Session>) {
         let device = state.incoming.as_ref().map(|current| current.device()).unwrap_or_default();
         state.incoming = None;
         state.notices.push(Notice { device, direction: Direction::Incoming, active: false });
-        crate::web::cast::access::report_direct(false, "");
+        crate::web::cast::access::report_direct(false, "", "", MODE_UNKNOWN);
     }
 }
 
 /// 会话真正建立（已回 `1102`）后由 `target` 登记播报。
 pub(super) fn started_incoming(session: &Arc<target::Session>) {
-    notify(session.device(), Direction::Incoming, true);
+    let device = session.device();
+    notify(device.clone(), Direction::Incoming, true);
     // 复用网页那条「正在被访问」的横幅与托盘状态：直连同样是一台设备在看本机，
-    // 出口也同样是窗口顶部那颗「停止共享」。
-    crate::web::cast::access::report_direct(true, &session.peer());
+    // 出口也同样是窗口顶部那颗「停止共享」。设备名 + IP + 设备类型一起给，点开明细才
+    // 说得清是对面那台手机还是另一台电脑。
+    crate::web::cast::access::report_direct(true, &device.name, &session.peer_ip(), device.mode);
 }
 
 // ————————————————————————————— 观看端（本机看对方）—————————————————————————————

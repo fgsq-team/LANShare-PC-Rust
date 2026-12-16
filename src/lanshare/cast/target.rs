@@ -66,6 +66,15 @@ impl Session {
         self.device.clone()
     }
 
+    /// 对端地址：握手里的 `devIp` 优先，缺了就用这条连接的真实地址。明细上只留个设备名
+    /// 不够，用户认的是 IP。
+    pub(super) fn peer_ip(&self) -> String {
+        if !self.device.ip.is_empty() {
+            return self.device.ip.clone();
+        }
+        self.conn.remote_addr().map(|addr| addr.ip().to_string()).unwrap_or_default()
+    }
+
     /// 用户点「停止共享」/ 引擎收摊：两条线程都会因连接断开而退出。
     pub(super) fn stop(&self) {
         self.stop.store(true, Ordering::Release);

@@ -536,6 +536,10 @@ pub struct Ui {
     pub access_title: Signal<String>,
     /// 横幅说明：谁在看、怎么停。
     pub access_detail: Signal<String>,
+    /// 「是谁在控制本机」详情框的开关：点横幅正文/标题展开。
+    pub access_open: Signal<bool>,
+    /// 框里那段明细（一条通道一行），打开那一刻现算：时长得按当时的时钟来。
+    pub access_body: Signal<String>,
     pub items: Signal<Vec<ThreadRow>>,
     pub empty_title: Signal<String>,
     pub empty_visible: Signal<bool>,
@@ -661,6 +665,8 @@ impl Ui {
             access_icon: signal(String::new()),
             access_title: signal(String::new()),
             access_detail: signal(String::new()),
+            access_open: signal(false),
+            access_body: signal(String::new()),
             items: signal(Vec::new()),
             empty_title: signal(String::new()),
             empty_visible: signal(false),

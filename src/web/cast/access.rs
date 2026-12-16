@@ -8,6 +8,11 @@
 //! 桌面端在心跳里 `take()` 排空、翻译成通知文案。
 
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use crate::lanshare::device::{
+    MODE_ANDROID, MODE_HARMONY, MODE_IOS, MODE_LINUX, MODE_MAC, MODE_UNKNOWN, MODE_WIN,
+};
 
 use super::manager::Kind;
 
@@ -107,6 +112,77 @@ pub struct Banner {
     pub detail: String,
 }
 
+/// 一条通道上正在发生的访问：谁、走的哪条路、从什么时候开始。
+///
+/// 横幅只说「有一个人在看」，用户点完想知道的是**哪几条通道、分别是谁**——`peer`
+/// 只留最后一个不够用，所以每条通道各记一份，结束即删。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Watcher {
+    /// 通道：摄像头，或屏幕（直连与网页都用屏幕，靠 `direct` 区分）
+    pub kind: Kind,
+    /// 走的是 V5 直连（对方的 LANShare 应用）而不是网页
+    pub direct: bool,
+    /// 这一路正在动本机的鼠标键盘
+    pub control: bool,
+    /// 对端标识（网页是 `IP:端口`，直连是设备名）；拿不到时为空串
+    pub peer: String,
+    /// 对端 IP。直连握手里的 `devIp` 可能为空，那时调用方给连接上的真实地址
+    pub ip: String,
+    /// 对端是什么设备（`device::MODE_*`）。网页那条拿不到，留 `MODE_UNKNOWN`
+    pub mode: i32,
+    /// 这一路开始的时间，只用来算「已持续多久」
+    pub since: Instant,
+}
+
+/// 对端是哪一类设备。用户要的是「手机 / 电脑」，不是我们内部的 `devMode` 数字。
+/// 网页那条没有设备类型可言，由调用方按通道写成「网页端」。
+fn platform(mode: i32) -> &'static str {
+    match mode {
+        MODE_ANDROID | MODE_IOS | MODE_HARMONY => "移动设备",
+        MODE_WIN | MODE_LINUX | MODE_MAC => "电脑",
+        _ => "其他设备",
+    }
+}
+
+impl Watcher {
+    /// 明细里的一行：谁 + 是什么设备 + 在干什么 + 持续多久。拿不到对端时退化成「一台设备」，
+    /// 不能空着。
+    fn line(&self) -> String {
+        let who = if self.peer.is_empty() { "一台设备".to_owned() } else { self.peer.clone() };
+        let via = if !self.direct {
+            "网页端".to_owned()
+        } else if self.ip.is_empty() {
+            platform(self.mode).to_owned()
+        } else if self.mode == MODE_UNKNOWN {
+            // 握手没带设备类型，但 IP 是实打实的：至少让人认得出是哪台机器
+            self.ip.clone()
+        } else {
+            format!("{} · {}", self.ip, platform(self.mode))
+        };
+        let what = match (self.kind, self.control) {
+            (Kind::Camera, _) => "正在使用你的摄像头",
+            (Kind::Screen, true) => "正在查看屏幕并操作鼠标键盘",
+            // 直连的同意本身就含操作，只是控制权位是网页那套的，这里按通道补上说法
+            (Kind::Screen, false) if self.direct => "正在查看并操作这台电脑",
+            (Kind::Screen, false) => "正在查看你的屏幕",
+        };
+        format!("{who}（{via}）{what} · 已持续 {}", human(self.since.elapsed()))
+    }
+}
+
+/// 把时长折成人一眼能读的中文：不到一分钟只说秒，往上才加分和小时。
+fn human(elapsed: Duration) -> String {
+    let secs = elapsed.as_secs();
+    if secs < 60 {
+        return format!("{secs} 秒");
+    }
+    let mins = secs / 60;
+    if mins < 60 {
+        return format!("{mins} 分 {} 秒", secs % 60);
+    }
+    format!("{} 小时 {} 分", mins / 60, mins % 60)
+}
+
 /// 当前是否有通道正在被别人看，以及最近一次来看的是谁。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Active {
@@ -118,6 +194,8 @@ pub struct Active {
     /// 直连的同意即含控制，所以不用再单列控制位。
     pub direct: bool,
     pub peer: String,
+    /// 每条还在生效的通道各自是谁，供横幅点开后的明细用。
+    pub watchers: Vec<Watcher>,
     /// 每报一次事件 +1；UI 侧据此判断「要不要重设托盘提示」，避免每拍都刷。
     pub version: u32,
 }
@@ -136,6 +214,12 @@ impl Active {
             (false, true, false) => Some(format!("LANShare · 摄像头正在被使用{who}")),
             (true, true, false) => Some(format!("LANShare · 屏幕与摄像头正在被访问{who}")),
         }
+    }
+
+    /// 横幅点开后的明细：还在生效的每条通道一行（谁、哪条路、多久）。
+    /// 没人在看就是空表，调用方据此显示「现在没有设备在访问这台电脑」。
+    pub fn detail(&self) -> Vec<String> {
+        self.watchers.iter().map(Watcher::line).collect()
     }
 
     /// 应用内横幅：有人在看就给出标题、说明与图标，否则 `None`。
@@ -186,8 +270,68 @@ struct State {
 
 static STATE: Mutex<State> = Mutex::new(State {
     queue: Vec::new(),
-    active: Active { screen: false, camera: false, control: false, direct: false, peer: String::new(), version: 0 },
+    active: Active {
+        screen: false,
+        camera: false,
+        control: false,
+        direct: false,
+        peer: String::new(),
+        watchers: Vec::new(),
+        version: 0,
+    },
 });
+
+/// 记下或刷新一条通道上的来源：换了对端就把时长重新起算，同一个人继续看就别动 `since`。
+///
+/// `peer` 为空表示这次调用只是翻状态位（比如交还控制权），不能顺手把已经记下的名字冲掉。
+/// `ip` / `mode` 只有直连那条通道拿得到（网页只知道对端地址），传空串与 `MODE_UNKNOWN` 即
+/// 表示"这次没有新信息"。
+fn note_watcher(
+    active: &mut Active,
+    kind: Kind,
+    direct: bool,
+    peer: &str,
+    ip: &str,
+    mode: i32,
+    control: bool,
+) {
+    let now = Instant::now();
+    if let Some(watcher) =
+        active.watchers.iter_mut().find(|entry| entry.kind == kind && entry.direct == direct)
+    {
+        if !peer.is_empty() && peer != watcher.peer {
+            watcher.peer = peer.to_owned();
+            watcher.since = now;
+        } else if watcher.peer.is_empty() {
+            watcher.peer = peer.to_owned();
+        }
+        if direct {
+            if mode != MODE_UNKNOWN && mode != watcher.mode {
+                watcher.mode = mode;
+            }
+            // 同一台设备换了网卡/重连上线，地址得跟着走，否则明细停在旧 IP 上指错机器
+            if !ip.is_empty() && ip != watcher.ip {
+                watcher.ip = ip.to_owned();
+                watcher.since = now;
+            }
+        }
+        watcher.control = control;
+        return;
+    }
+    active.watchers.push(Watcher {
+        kind,
+        direct,
+        control,
+        peer: peer.to_owned(),
+        ip: ip.to_owned(),
+        mode,
+        since: now,
+    });
+}
+
+fn drop_watcher(active: &mut Active, kind: Kind, direct: bool) {
+    active.watchers.retain(|entry| !(entry.kind == kind && entry.direct == direct));
+}
 
 /// 通道状态跨过「正在推流」边界时调一次。
 pub fn report(kind: Kind, phase: Phase, peer: &str, rejoin: bool) {
@@ -201,14 +345,21 @@ pub fn report(kind: Kind, phase: Phase, peer: &str, rejoin: bool) {
             if !peer.is_empty() {
                 state.active.peer = peer.to_owned();
             }
+            // 通道上原来挂着的控制权要跟着这条记录走，否则明细里会写「只在看」
+            let control = kind == Kind::Screen && state.active.control;
+            note_watcher(&mut state.active, kind, false, peer, "", MODE_UNKNOWN, control);
         }
         Phase::Stopped => match kind {
             // 屏幕共享结束，控制权自然一并没了：控制是挂在投屏通道上的。
             Kind::Screen => {
                 state.active.screen = false;
                 state.active.control = false;
+                drop_watcher(&mut state.active, Kind::Screen, false);
             }
-            Kind::Camera => state.active.camera = false,
+            Kind::Camera => {
+                state.active.camera = false;
+                drop_watcher(&mut state.active, Kind::Camera, false);
+            }
         },
     }
     state.active.version = state.active.version.wrapping_add(1);
@@ -229,6 +380,16 @@ pub fn report_control(on: bool, peer: &str) {
     if on && !peer.is_empty() {
         state.active.peer = peer.to_owned();
     }
+    // 控制位挂在网页投屏那条通道上；交还时只翻位，名字留着别冲掉
+    note_watcher(
+        &mut state.active,
+        Kind::Screen,
+        false,
+        if on { peer } else { "" },
+        "",
+        MODE_UNKNOWN,
+        on,
+    );
     state.active.version = state.active.version.wrapping_add(1);
     if !on {
         return;
@@ -247,7 +408,9 @@ pub fn report_control(on: bool, peer: &str) {
 ///
 /// 与网页通道共用同一套横幅与托盘状态，这样「停止共享」那颗按钮是唯一的结束入口，
 /// 不必为直连再做一个并列的横幅。只在真的跨边界时排事件，理由同 [`report_control`]。
-pub fn report_direct(on: bool, peer: &str) {
+///
+/// `peer` / `ip` / `mode` 来自握手时的对端设备，明细要能说清「是对面那台手机还是电脑」。
+pub fn report_direct(on: bool, peer: &str, ip: &str, mode: i32) {
     let mut state = STATE.lock().unwrap_or_else(|error| error.into_inner());
     if state.active.direct == on {
         return;
@@ -255,6 +418,12 @@ pub fn report_direct(on: bool, peer: &str) {
     state.active.direct = on;
     if on && !peer.is_empty() {
         state.active.peer = peer.to_owned();
+    }
+    // 直连的同意即含操作，所以这条通道一开始就记成「能动手」
+    if on {
+        note_watcher(&mut state.active, Kind::Screen, true, peer, ip, mode, true);
+    } else {
+        drop_watcher(&mut state.active, Kind::Screen, true);
     }
     state.active.version = state.active.version.wrapping_add(1);
     state.queue.push(Access {
@@ -405,8 +574,8 @@ mod tests {
     fn a_direct_session_reads_as_another_device() {
         let _guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let _ = take();
-        report_direct(true, "Pixel");
-        report_direct(true, "Pixel");
+        report_direct(true, "Pixel", "10.0.0.9", MODE_ANDROID);
+        report_direct(true, "Pixel", "10.0.0.9", MODE_ANDROID);
         let events = take();
         assert_eq!(events.len(), 1, "重复开始只该报一次");
         assert!(events[0].title().contains("这台电脑"));
@@ -417,11 +586,73 @@ mod tests {
         assert!(banner.detail.contains("Pixel"), "横幅要说是谁：{}", banner.detail);
         assert!(active().tooltip().unwrap().contains("Pixel"));
 
-        report_direct(false, "");
+        report_direct(false, "", "", MODE_UNKNOWN);
         let stopped = take();
         assert_eq!(stopped.len(), 1, "结束也是一次边界");
         assert!(stopped[0].title().contains("已结束"));
         assert!(!active().direct, "结束位要落回 false");
         assert!(!stopped[0].body().contains("Pixel"), "结束通知不必再说是谁：{}", stopped[0].body());
+    }
+
+    /// 点开横幅要看到的是「哪几条通道、分别是谁、多久了」。`peer` 只留最后接入的那台，
+    /// 所以明细必须自己按通道记，而不是拿那个字段凑。
+    #[test]
+    fn detail_lists_every_live_channel_with_its_peer() {
+        let _guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let _ = take();
+        report(Kind::Screen, Phase::Started, "10.0.0.4:5200", false);
+        report(Kind::Camera, Phase::Started, "10.0.0.6:5300", false);
+        report_direct(true, "Pixel", "10.0.0.9", MODE_ANDROID);
+
+        let detail = active().detail();
+        assert_eq!(detail.len(), 3, "三条通道各一行：{detail:?}");
+        assert!(detail.iter().any(|line| line.contains("10.0.0.4:5200") && line.contains("网页端")));
+        assert!(detail.iter().any(|line| line.contains("10.0.0.6:5300") && line.contains("摄像头")));
+        assert!(
+            detail.iter().any(|line| line.contains("Pixel")
+                && line.contains("10.0.0.9")
+                && line.contains("移动设备")),
+            "直连那行要点名设备、IP 和它是哪一类：{detail:?}"
+        );
+        assert!(detail.iter().all(|line| line.contains("已持续")));
+
+        report_control(true, "10.0.0.4:5200");
+        let driven = active().detail();
+        assert!(
+            driven.iter().any(|line| line.contains("10.0.0.4:5200") && line.contains("操作鼠标键盘")),
+            "开控制后那一行要升级说法：{driven:?}"
+        );
+        assert_eq!(driven.len(), 3, "开控制不新增通道");
+
+        report(Kind::Camera, Phase::Stopped, "", false);
+        assert_eq!(active().detail().len(), 2, "结束的通道要掉出去");
+        report_direct(false, "", "", MODE_UNKNOWN);
+        report_control(false, "");
+        report(Kind::Screen, Phase::Stopped, "", false);
+        assert!(active().detail().is_empty(), "全停了就不该留下明细");
+    }
+
+    /// 明细里说「手机」还是「电脑」，看的是握手带来的设备类型，不是它从哪条代码路径连进来的。
+    #[test]
+    fn a_direct_peer_is_named_by_its_platform() {
+        let row = |peer: &str, ip: &str, mode: i32| {
+            Watcher {
+                kind: Kind::Screen,
+                direct: true,
+                control: true,
+                peer: peer.to_owned(),
+                ip: ip.to_owned(),
+                mode,
+                since: Instant::now(),
+            }
+            .line()
+        };
+        let phone = row("Pixel", "10.0.0.9", MODE_ANDROID);
+        assert!(phone.contains("10.0.0.9") && phone.contains("移动设备"), "{phone}");
+        let pc = row("Desk", "10.0.0.3", MODE_WIN);
+        assert!(pc.contains("10.0.0.3") && pc.contains("电脑"), "{pc}");
+        // 握手没带类型时也不能空着：有 IP 就报 IP，两者都没有退化成「其他设备」
+        assert!(row("Ghost", "", MODE_UNKNOWN).contains("其他设备"));
+        assert!(row("Ghost", "10.0.0.77", MODE_UNKNOWN).contains("10.0.0.77"));
     }
 }

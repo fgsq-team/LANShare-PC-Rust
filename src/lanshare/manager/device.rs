@@ -16,6 +16,8 @@ pub const MODE_LINUX: i32 = 3;
 pub const MODE_MAC: i32 = 4;
 /// iOS。
 pub const MODE_IOS: i32 = 5;
+/// 鸿蒙。原版 `Device.HARMONY_OS`，与 iOS 一样归到「移动设备」那一类展示。
+pub const MODE_HARMONY: i32 = 6;
 
 /// 心跳超时：20 秒没收到包就认为下线（与原版一致）。
 pub const HEARTBEAT_TIMEOUT_MS: i64 = 20 * 1000;

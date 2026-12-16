@@ -59,6 +59,7 @@ pub fn root(ui: &Ui, tx: &Sender<Msg>, skin: Skin) -> Element {
         .child(dialogs::picker(ui, tx, skin))
         .child(dialogs::settings(ui, tx))
         .child(dialogs::clear_all(ui, tx))
+        .child(dialogs::access_detail(ui, tx))
         .child(dialogs::delete_file(ui, tx))
         .child(dialogs::about(ui, tx))
         .child(dialogs::update(ui, tx))
@@ -77,6 +78,7 @@ pub fn root(ui: &Ui, tx: &Sender<Msg>, skin: Skin) -> Element {
 /// 给个「×」把横幅点掉，人还在看，只会带来虚假的安全感；真不想被看就点右边的停止。
 fn access_banner(ui: &Ui, tx: &Sender<Msg>, skin: Skin) -> Element {
     let sender = tx.clone();
+    let detail_tx = tx.clone();
     // 图标随通道换（屏幕 / 相机），用单元素 `host_signal` 重建；信号里只存图标名。
     let icon = ui.access_icon.map(|name| vec![name.clone()]);
     Element::row()
@@ -111,7 +113,14 @@ fn access_banner(ui: &Ui, tx: &Sender<Msg>, skin: Skin) -> Element {
                         .fg_role(Role::TextMuted)
                         .max_lines(1)
                         .truncate(Truncate::End),
-                ),
+                )
+                // 横幅只截一行，说不完「是哪几台、分别看了多久」。点文字展开明细——
+                // 不做成关闭按钮：点掉横幅不等于没人看了，那是两回事。
+                .clickable()
+                .cursor(CursorShape::Hand)
+                .on_click(move |_| {
+                    let _ = detail_tx.send(Msg::OpenAccessDetail);
+                }),
         )
         .child(
             Element::button("停止共享").height(32).intent(Intent::Danger).on_click(move |_| {
