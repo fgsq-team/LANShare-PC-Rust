@@ -139,6 +139,10 @@ fn md_template(name: &str) -> &'static str {
         // 否则按下去看不出变化（未登记的图名只会安静画成同一个兜底圆点）。
         "volume_up" => include_str!("../assets/md/volume_up.svg"),
         "volume_off" => include_str!("../assets/md/volume_off.svg"),
+        // 键盘通道两态：跟随本机输入法（翻译）与英文直通（键盘）。两枚都得各自有图，
+        // 否则切了模式按钮看着没动——和声音按钮同一讲究。
+        "translate" => include_str!("../assets/md/translate.svg"),
+        "keyboard" => include_str!("../assets/md/keyboard.svg"),
         // 兜底：一个小实心圆点，让写错的图标名在画面上露个斑，而不是彻底看不见。
         _ => include_str!("../assets/md/unknown.svg"),
     }
@@ -361,7 +365,7 @@ mod tests {
     fn cast_nav_icons_each_resolve_to_their_own_template() {
         let fallback = md_template("__no_such_icon__");
         let mut seen: Vec<&str> = Vec::new();
-        for name in ["home", "arrow_back", "crop_square", "refresh", "volume_up", "volume_off"] {
+        for name in ["home", "arrow_back", "crop_square", "refresh", "volume_up", "volume_off", "translate", "keyboard"] {
             let svg = md_template(name);
             assert_ne!(svg, fallback, "{name} 没登记，落到了兜底圆点");
             assert!(!seen.contains(&svg), "{name} 与前面某枚共用同一张图");
@@ -460,14 +464,14 @@ mod tests {
     /// 圆斑，肉眼当成「图标坏了」）；文件要真能当 svg 解析，着色后占位符也要替换干净。
     #[test]
     fn every_referenced_material_icon_resolves_to_a_real_path() {
-        const NAMES: [&str; 31] = [
+        const NAMES: [&str; 33] = [
             "search", "content_copy", "refresh", "dark_mode", "settings", "info", "qr_code",
             "more_vert", "mood", "warning", "close", "chat_bubble", "groups", "done", "done_all",
             "delete", "folder", "battery_charging_full", "arrow_back", "arrow_forward",
             "rotate_left", "rotate_right", "save", "open_in_new", "fullscreen",
             "screen_share", "videocam",
             // 投屏窗那排按钮：漏登记只会安静地画成兜底圆点，光看代码发现不了。
-            "home", "crop_square", "volume_up", "volume_off",
+            "home", "crop_square", "volume_up", "volume_off", "translate", "keyboard",
         ];
         let fallback = md_template("__not_an_icon__");
         for name in NAMES {

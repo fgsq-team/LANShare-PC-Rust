@@ -1,9 +1,11 @@
 //! V5 直连投屏窗：本机看对方（对方是安卓时还能反手控制它）。
 //!
-//! 数据全在 [`crate::lanshare::cast::viewer`] 那条读线程里备着：这个窗只做五件事——
+//! 数据全在 [`crate::lanshare::cast::viewer`] 那条读线程里备着：这个窗只做六件事——
 //! 每 33ms 取一次最新帧贴上屏、把指针与滚轮翻成 `TYPE_TOUCH` 发回去、按导航键发 `TYPE_KEY`
-//! （底部三个按钮、`H`/`B`/`R`，以及鼠标右键=返回、中键=主页、侧键「上一页」=最近任务）、
-//! 用声音按钮（或 `M`）发 `TYPE_AUDIO_MUTE` 开关对方的声音、对方转屏时换一扇形状相合的窗
+//! （底部三个按钮、`Ctrl`+`H`/`B`/`R`，以及鼠标右键=返回、中键=主页、侧键「上一页」=最近任务）、
+//! 把本机键盘翻成 `TYPE_TEXT`/`TYPE_KEY_EVENT` 发过去（见 `CastCanvas::key`，本机停在中文
+//! 输入法时按 `Ctrl+D` 切「英文直通」才能打英文）、
+//! 用声音按钮（或 `Ctrl+M`）发 `TYPE_AUDIO_MUTE` 开关对方的声音、对方转屏时换一扇形状相合的窗
 //! （windui 没有「改已开窗口尺寸」的接口，横竖屏互换只能关掉再开，见 `swap_window`）。
 //! 会话断了由 `viewer` 自己摘牌，这里只负责收窗。
 //!
@@ -60,6 +62,8 @@ struct Chrome {
     badge_on: Signal<bool>,
     /// 声音开关（本机在放 / 已静音），驱动按钮换图与变色。
     audio_on: Signal<bool>,
+    /// 英文直通：真则按键按本机物理键盘布局换算成字符，本机输入法不参与（见 `raw_char`）。
+    direct: Signal<bool>,
     /// 焦点计数：点过导航按钮后把焦点抢回画布，否则快捷键全哑。
     focus: Signal<u64>,
 }
@@ -174,6 +178,7 @@ impl Session {
             badge: signal(String::new()),
             badge_on: signal(false),
             audio_on: signal(audio),
+            direct: signal(false),
             focus: signal(0u64),
         });
         Rc::new(RefCell::new(Self {
@@ -228,7 +233,8 @@ impl Session {
         Some((x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)))
     }
 
-    /// 对方开放控制才发采样，否则一个字节都不该写出去（对方的 `TYPE_CONTROL_STATUS` 是唯一判据）。
+    /// 发一个采样。对方没开放控制时照发：安卓那边把「收到触摸」当成弹授权引导的触发器，
+    /// 本机不拦，才能让对方知道是卡在无障碍上而不是窗坏了。状态只驱动徽标文案。
     fn send(&self, phase: &str, x: f64, y: f64, dt: i64) {
         if let Err(error) = self.view.touch(phase, TOUCH_ID, x, y, dt) {
             crate::utils::trace_log::trace(&format!("cast 发送 {phase} 失败: {error}"));
@@ -241,9 +247,6 @@ impl Session {
     /// `vertical` 为真时吃 `Wheel`：正数 = 向上滚 = 内容往下走 = 手指往下划，即坐标减小方向取反。
     /// 抬手后内容会带一点惯性，这跟真手指划完的效果一致，不需要额外补帧。
     fn flick(&mut self, at: Point, steps: i32, vertical: bool) {
-        if !self.view.control_enabled() {
-            return;
-        }
         let Some((mut x, mut y)) = self.point_at(at) else { return };
         // 手指位移与滚动方向相反：向上滚（steps 正）要手指往下划，即坐标增大
         let delta = wheel_notches(steps).clamp(-3.0, 3.0) * FLICK_RATIO;
@@ -271,14 +274,18 @@ impl Session {
         sample("end", 1.0, FLICK_MS);
     }
 
-    /// 刷新徽标：对方开没开控制、连接还在不在。
+    /// 刷新徽标：对方开没开控制、键盘通道通不通、连接还在不在。
     fn sync_badge(&self) {
         let text = if !self.view.alive() {
             "连接已断开"
-        } else if self.view.control_enabled() {
-            "可以操作对方"
-        } else {
+        } else if !self.view.control_enabled() {
             "对方未开放控制"
+        } else if !self.view.keyboard_usable() {
+            // 打字进不去是对方那边的配置（LANShare 没被选成输入法、也没开无障碍），
+            // 不写明白就会被当成本机的毛病：触摸明明能动，键盘却什么都打不出来
+            "可操作，但对方键盘未就绪"
+        } else {
+            "可以操作对方"
         };
         if self.chrome.badge.get() != text {
             self.chrome.badge.set(text.to_owned());
@@ -404,6 +411,61 @@ fn side_edge(_title: &str, was: &mut bool) -> bool {
     false
 }
 
+/// 英文直通：把这个键按**本机物理键盘布局**换算成字符，本机输入法不参与。
+///
+/// `ToUnicodeEx` 吃虚拟键码 + 扫描码 + 一份键态，绕开输入法，所以中文输入法开着也照样拿到
+/// `a` 和 `@`。`HKL` 传 `None` 即「用当前线程的键盘布局」。返回 `None` 的四种情况：具名键
+/// （回车、方向键那类本就不产字符，归按键帧）、带 Ctrl/Alt/Win 的组合（不是一个字符）、
+/// 算出来是控制字符，以及死键——死键返回 `-1`，这一下确实还没定，下一键那次调用会连重音
+/// 一起算成成品，所以这里吞掉是对的。
+///
+/// 只在直通模式下调用：`ToUnicodeEx` 会动输入法的死键状态，跟随本机输入法时去问它一刀，
+/// 会把正在拼的那串拼音搅乱。
+#[cfg(windows)]
+fn raw_char(event: &KeyEvent) -> Option<String> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, MapVirtualKeyW, ToUnicodeEx, MAPVK_VK_TO_VSC, VK_NUMLOCK, VK_SHIFT,
+    };
+    if event.ctrl || event.alt || event.meta {
+        return None;
+    }
+    // windui 把回车/方向键/F 键都具名了，落进 `Other` 的正是字母数字与标点这批
+    let Key::Other(vk) = event.key else {
+        return None;
+    };
+    let mut state = [0u8; 256];
+    if event.shift {
+        state[VK_SHIFT.0 as usize] = 0x80;
+    }
+    // NumLock 决定小键盘出数字还是出导航键；键态里那一位置的是「开关开着」，不是「正按着」
+    let numlock = (unsafe { GetAsyncKeyState(VK_NUMLOCK.0 as i32) } as u16) & 0x01 != 0;
+    if numlock {
+        state[VK_NUMLOCK.0 as usize] = 0x01;
+    }
+    let mut buffer = [0u16; 4];
+    // SAFETY: 键态与缓冲区都在本栈上，缓冲区长度由切片自己带给系统。
+    let written = unsafe {
+        let scan = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+        ToUnicodeEx(vk, scan, &state, &mut buffer, 0, None)
+    };
+    // 0 = 这个键在当前布局不出字；-1 = 死键，本下不送，留给下一键合成
+    if written <= 0 {
+        return None;
+    }
+    let value: String = String::from_utf16_lossy(&buffer[..written as usize])
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .collect();
+    (!value.is_empty()).then_some(value)
+}
+
+/// 非 Windows 没有「物理键位 → 字符」的现成换算（X11 那侧得另接 xkb），所以直通不产出字符，
+/// 行为与不开直通相同。按钮也只在那一侧出现，见 `nav_bar`。
+#[cfg(not(windows))]
+fn raw_char(_event: &KeyEvent) -> Option<String> {
+    None
+}
+
 /// 导航键：只有被控端是安卓时有意义，发错了对方也只是记一句不认识。
 fn press_key(shared: &Shared, name: &str, label: &str) {
     let view = shared.borrow().view.clone();
@@ -451,21 +513,69 @@ fn nav_bar(shared: &Shared, chrome: &Chrome) -> Element {
     })
     .width(22)
     .height(20);
-    Element::row()
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut bar = Element::row()
         .width_match()
         .height(BAR_HEIGHT)
         .cross(Align::Center)
         .spacing(6)
         .padding_edges(Insets::new(10, 0, 10, 0))
         .bg(theme::PREVIEW_BAR_BG)
-        .child(nav_button("crop_square", "最近任务 (R)", "recents", shared, chrome))
-        .child(nav_button("home", "桌面 (H)", "home", shared, chrome))
-        .child(nav_button("arrow_back", "返回 (B)", "back", shared, chrome))
+        .child(nav_button("crop_square", "最近任务 (Ctrl+R)", "recents", shared, chrome))
+        .child(nav_button("home", "桌面 (Ctrl+H)", "home", shared, chrome))
+        .child(nav_button("arrow_back", "返回 (Ctrl+B)", "back", shared, chrome))
         // 左右两组之间顶开：windui 的横排没有主轴对齐可调，只能塞一枚带权重的空元素当弹簧
         .child(Element::leaf().weight(1.0))
-        .child(mark)
-        .child(audio_button(shared, chrome))
+        .child(mark);
+    // 直通要靠 Windows 的键盘布局换算（`ToUnicodeEx`），别的系统没有对应换算，
+    // 摆一枚按下去毫无反应的按钮只会让人以为坏了，所以只在能干活的那一侧出现。
+    #[cfg(windows)]
+    {
+        bar = bar.child(direct_button(chrome));
+    }
+    bar.child(audio_button(shared, chrome))
         .child(nav_button("refresh", "要一个关键帧（画面花了就点）", "key", shared, chrome))
+}
+
+/// 直通按钮：图标与提示随 `chrome.direct` 换态，点一下只改本机的取字方式，不通知对方。
+///
+/// 与声音按钮同一写法（`host_signal` 重建时才换 `ImageContent`），容器钉死宽高。
+#[cfg(windows)]
+fn direct_button(chrome: &Chrome) -> Element {
+    let focus = chrome.focus;
+    let state = chrome.direct;
+    Element::host_signal(chrome.direct.map(|on| vec![*on]), move |on: bool| {
+        let (icon, tip) = if on {
+            (
+                "keyboard",
+                "英文直通：按键按本机键盘布局直接换算，输入法不参与（打不进中文，Ctrl+D）",
+            )
+        } else {
+            (
+                "translate",
+                "跟随本机输入法：输入法拼出什么就送什么（要打英文先按 Ctrl+D 切直通）",
+            )
+        };
+        Element::icon_button_content(assets::md_icon_content(icon, theme::PREVIEW_FG))
+            .height(30)
+            .bg(theme::PREVIEW_BUTTON)
+            .corner(theme::PREVIEW_BUTTON_CORNER)
+            .tooltip(tip.to_owned())
+            .on_click(move |ctx| {
+                toggle_direct(state);
+                ctx.mark_dirty();
+                focus.update(|count| *count += 1);
+            })
+    })
+    .width(34)
+    .height(30)
+}
+
+/// 切直通：只改本机这一窗的取字方式——对面根本不知道也不关心字是怎么来的。
+fn toggle_direct(state: Signal<bool>) {
+    let next = !state.get();
+    state.set(next);
+    crate::utils::trace_log::trace(&format!("cast 英文直通 = {next}"));
 }
 
 /// 声音按钮：图标与提示随 `chrome.audio_on` 换态，点一下同时改本机静音状态和通知对方。
@@ -479,9 +589,9 @@ fn audio_button(shared: &Shared, chrome: &Chrome) -> Element {
     // 与徽标那枚同一写法：值包成单元素 Vec 交给 host_signal，闭包里再按 bool 分岔
     Element::host_signal(chrome.audio_on.map(|on| vec![*on]), move |on: bool| {
         let (icon, tip) = if on {
-            ("volume_up", "正在放对方的声音，点击静音 (M)")
+            ("volume_up", "正在放对方的声音，点击静音 (Ctrl+M)")
         } else {
-            ("volume_off", "已静音，点击播放对方的声音 (M)")
+            ("volume_off", "已静音，点击播放对方的声音 (Ctrl+M)")
         };
         // `host_signal` 的重建闭包是 `Fn`，每次重建都得自己拿一份句柄，不能把外层的移进去
         let session = Rc::clone(&session);
@@ -592,6 +702,20 @@ impl Widget for CastCanvas {
         true
     }
 
+    /// 声明「这块画布收输入法上屏的字」，这条决定的是**本机输入法挂不挂在本窗上**。
+    ///
+    /// windui 只看这个钩子：焦点控件不接受输入法时，Windows 侧直接
+    /// `ImmAssociateContextEx(hwnd, _, 0)` 把输入法上下文从窗口摘掉（`platform::win32::sync_ime`）。
+    /// 摘掉之后的现象很难往别处猜：键照旧进 `WM_CHAR`，但永远是键盘布局那套裸字符——中文输入法
+    /// 拼不出字，按 Shift 切中/英、语言栏换输入法统统没反应，看着就像「键盘被锁死在英文」。
+    /// 本窗的「跟随本机输入法」模式靠的就是上屏那几个字，所以必须报 `true`。
+    ///
+    /// 不报 `ime_caret`：画布没有插入符，候选窗退回输入法自己的默认位置（trait 文档里给自绘
+    /// 控件留的正是这一档）。
+    fn accepts_ime(&self) -> bool {
+        true
+    }
+
     /// 吞下命中：指针事件是本窗的正事，不该穿到画布下面去。
     fn hit_opaque(&self) -> bool {
         true
@@ -636,12 +760,8 @@ impl CastCanvas {
                 }
                 let mut session = self.shared.borrow_mut();
                 let Some((x, y)) = session.point_at(event.pos) else { return false };
-                if !session.view.control_enabled() {
-                    // 对方没开控制：点了也不动，但要说一声，别让人以为窗坏了
-                    session.sync_badge();
-                    ctx.mark_dirty();
-                    return true;
-                }
+                // 对方没开放控制也照样发这一笔：触摸到达才是让对方弹出无障碍引导的信号，
+                // 本机一按下就自己吞掉，整条授权链就没有入口了。徽标继续显示「对方未开放控制」。
                 session.send("begin", x, y, 0);
                 session.press = Some((event.pos, Instant::now()));
                 session.last = Some(event.pos);
@@ -681,32 +801,206 @@ impl CastCanvas {
         }
     }
 
+    /// 键盘捕获：焦点在画布上时，本机敲的字符和键都转成投屏帧送进对方。
+    ///
+    /// 两条路，与网页端那套（`lanshareStream.js` 的 20/21 号命令）字段逐字相同，所以安卓侧
+    /// 直接复用同一个执行体 `RemoteKeyboard`：
+    /// - 可打印字符走 `TYPE_TEXT`。默认这条吃 `Char`（即 `WM_CHAR`）：大小写、Shift 后的符号、
+    ///   各种键盘布局、乃至中文输入法拼完上屏的那几个字，系统都算好了。本机停在中文输入法时
+    ///   字母会被拼写串吃掉，所以要打英文得按 `Ctrl+D` 切「英文直通」——改由物理键位换算字符
+    ///   （见 `raw_char`），本机输入法完全不参与。
+    /// - 不产生字符的键（回车、退格、方向键、翻页、F 键）和带 Ctrl/Alt/Win 的组合走
+    ///   `TYPE_KEY_EVENT`。裸字母数字符号的 `Other(VK)` 一律不发——同一次按键随后必来一个
+    ///   `Char`，两条都发对方就打进双份。
     fn key(&mut self, ctx: &mut EventCtx, event: &KeyEvent) -> bool {
-        if !event.pressed || event.ctrl || event.alt || event.meta || event.shift {
+        if !event.pressed {
             return false;
         }
-        let name = match event.key {
-            Key::Escape => return false,
-            Key::Char(letter) => match letter.to_ascii_lowercase() {
-                'h' => "home",
-                'b' => "back",
-                'r' => "recents",
-                // 声音是本机的事，不发安卓按键，单独走一条开关
-                'm' => {
+        // 本机自己吃的几个组合键（与底部那条栏一一对应）。裸 h/b/r/m 早就不够用了——
+        // 那些字母现在要拿去给对方打字，快捷键只能让位给 Ctrl。
+        if event.ctrl && !event.alt && !event.meta {
+            match local_key(event.key) {
+                Some(Local::Audio) => {
                     let state = self.shared.borrow().chrome.audio_on;
                     toggle_audio(&self.shared, state);
                     ctx.mark_dirty();
                     return true;
                 }
-                _ => return false,
-            },
-            _ => return false,
+                Some(Local::Direct) => {
+                    let state = self.shared.borrow().chrome.direct;
+                    toggle_direct(state);
+                    ctx.mark_dirty();
+                    return true;
+                }
+                Some(Local::Nav(name)) => {
+                    press_key(&self.shared, name, "键盘导航");
+                    return true;
+                }
+                None => {}
+            }
+        }
+        // Escape 留给本机：投屏窗不能把「关掉窗口」这层意思也送进手机，否则人会被锁在远端里
+        if event.key == Key::Escape {
+            return false;
+        }
+        let (view, direct) = {
+            let session = self.shared.borrow();
+            (session.view.clone(), DIRECT && session.chrome.direct.get())
         };
-        let view = self.shared.borrow().view.clone();
-        let _ = view.key(name);
-        ctx.mark_dirty();
+        if !view.control_enabled() {
+            // 对方没开放控制：按键照样该消失（这是对方的屏幕），但要说一声，与点空白处同一个反应
+            self.shared.borrow().sync_badge();
+            ctx.mark_dirty();
+            return true;
+        }
+        if let Key::Char(ch) = event.key {
+            if direct {
+                // 直通模式下字符已由下面的物理键位换算发过，这条是重复；表情面板那类没有键位
+                // 的插入会被一并吞掉——「本机输入法不参与」本来就是这个意思
+                return true;
+            }
+            // Ctrl+字母那类系统还会补一个 0x03 之类的控制字符：那不算文本，组合键走下面的按键帧
+            if ch.is_control() {
+                return false;
+            }
+            if let Err(error) = view.text(&ch.to_string()) {
+                crate::utils::trace_log::trace(&format!("cast 发送字符失败: {error}"));
+            }
+            return true;
+        }
+        if direct
+            && let Some(value) = raw_char(event)
+        {
+            if let Err(error) = view.text(&value) {
+                crate::utils::trace_log::trace(&format!("cast 发送直通字符失败: {error}"));
+            }
+            return true;
+        }
+        let command = event.ctrl || event.alt || event.meta;
+        let Some(code) = web_key(event.key, command) else {
+            // 裸字母数字符号（随后有同一个字符的 `Char`）与修饰键本身（只是一种状态，不是输入）
+            return false;
+        };
+        let mods = u8::from(event.ctrl)
+            | (u8::from(event.alt) << 1)
+            | (u8::from(event.shift) << 2)
+            | (u8::from(event.meta) << 3);
+        if let Err(error) = view.key_event(code, mods) {
+            crate::utils::trace_log::trace(&format!("cast 发送按键 {code} 失败: {error}"));
+        }
         true
     }
+}
+
+/// 直通这条路只在 Windows 存在（换算靠 `ToUnicodeEx`，见 `raw_char`）。其它系统上把它当恒假：
+/// 既不接 `Ctrl+D`，也不吞 `Char`——否则按一下就打字全无，界面上还没有任何提示。
+const DIRECT: bool = cfg!(windows);
+
+/// `Ctrl` 组合里本机自己响应的动作。
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Local {
+    /// 安卓导航键：home / back / recents。
+    Nav(&'static str),
+    /// 本机声音开关。
+    Audio,
+    /// 本机「英文直通」开关。
+    Direct,
+}
+
+/// 认 `Ctrl` + 字母。字母在 Windows 上有两种来法：`Other(VK_A..)` 是按键本身，
+/// 少数情况下系统只补一个 `Char`，所以两条都认。
+fn local_key(key: Key) -> Option<Local> {
+    let letter = match key {
+        Key::Char(ch) => ch.to_ascii_lowercase(),
+        Key::Other(vk) if (0x41..=0x5A).contains(&vk) => (b'a' + (vk - 0x41) as u8) as char,
+        _ => return None,
+    };
+    match letter {
+        'h' => Some(Local::Nav("home")),
+        'b' => Some(Local::Nav("back")),
+        'r' => Some(Local::Nav("recents")),
+        // 声音与直通都是本机自己的事，不发安卓按键，各自走一条开关
+        'm' => Some(Local::Audio),
+        'd' if DIRECT => Some(Local::Direct),
+        _ => None,
+    }
+}
+
+/// 被控端的键位名表（安卓 `WebKeyMap` 只认网页 `KeyboardEvent.code` 这一套命名）。
+const LETTERS: [&str; 26] = [
+    "KeyA", "KeyB", "KeyC", "KeyD", "KeyE", "KeyF", "KeyG", "KeyH", "KeyI", "KeyJ", "KeyK",
+    "KeyL", "KeyM", "KeyN", "KeyO", "KeyP", "KeyQ", "KeyR", "KeyS", "KeyT", "KeyU", "KeyV",
+    "KeyW", "KeyX", "KeyY", "KeyZ",
+];
+const DIGITS: [&str; 10] = ["Digit0", "Digit1", "Digit2", "Digit3", "Digit4", "Digit5", "Digit6", "Digit7", "Digit8", "Digit9"];
+const NUMPAD: [&str; 10] = ["Numpad0", "Numpad1", "Numpad2", "Numpad3", "Numpad4", "Numpad5", "Numpad6", "Numpad7", "Numpad8", "Numpad9"];
+const FUNCS: [&str; 12] = ["F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12"];
+
+/// 把 windui 的键翻成网页那套键位名。
+///
+/// 返回 `None` 有两种：这键我们表达不了（修饰键本身、没映射到的虚拟码），或者它**裸按时会另外
+/// 补一个可打印字符**（`printable`）——那一次输入归 `Char` 事件的文本帧管，两边都发对方就打成双份。
+/// 带 Ctrl/Alt/Win 时（`command`）连字母也要发：组合键在安卓只有输入法那条路表达得了。
+///
+/// `Insert` 和小键盘四则运算符对面还没进表（网页那侧同样没有），发过去是对面一句「不认识」，
+/// 不影响别的键，所以照发——将来补表就自动通了。
+fn web_key(key: Key, command: bool) -> Option<&'static str> {
+    let (code, printable) = match key {
+        Key::Enter => ("Enter", false),
+        Key::Backspace => ("Backspace", false),
+        Key::Delete => ("Delete", false),
+        Key::Tab => ("Tab", false),
+        Key::Insert => ("Insert", false),
+        Key::Home => ("Home", false),
+        Key::End => ("End", false),
+        Key::PageUp => ("PageUp", false),
+        Key::PageDown => ("PageDown", false),
+        Key::Up => ("ArrowUp", false),
+        Key::Down => ("ArrowDown", false),
+        Key::Left => ("ArrowLeft", false),
+        Key::Right => ("ArrowRight", false),
+        Key::ContextMenu => ("ContextMenu", false),
+        // 这几个既给具名变体也给 `Other(VK)`，认法一致
+        Key::Space => ("Space", true),
+        Key::NumpadAdd => ("NumpadAdd", true),
+        Key::NumpadSubtract => ("NumpadSubtract", true),
+        Key::NumpadMultiply => ("NumpadMultiply", true),
+        Key::NumpadDivide => ("NumpadDivide", true),
+        Key::F(n) => (*FUNCS.get(usize::from(n).checked_sub(1)?)?, false),
+        Key::Other(vk) => {
+            let mapped = vk_code(vk)?;
+            return if mapped.1 && !command { None } else { Some(mapped.0) };
+        }
+        _ => return None,
+    };
+    (!printable || command).then_some(code)
+}
+
+/// 虚拟键码 →（网页键位名，裸按时会不会另外补一个可打印字符）。
+///
+/// 这里只剩 windui 不具名的那批：字母、主键盘数字、小键盘数字与小数点、主键盘标点。
+/// 方向键、翻页、F 键那些在平台层就翻成具名变体了，由上面那张表管，两条路不会撞车。
+fn vk_code(vk: u32) -> Option<(&'static str, bool)> {
+    Some(match vk {
+        0x41..=0x5A => (*LETTERS.get((vk - 0x41) as usize)?, true),
+        0x30..=0x39 => (*DIGITS.get((vk - 0x30) as usize)?, true),
+        0x60..=0x69 => (*NUMPAD.get((vk - 0x60) as usize)?, true),
+        // 修饰键本身只是一种状态，不是一次输入，对面也是直接忽略——不发
+        0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5 => return None,
+        0x6E => ("NumpadDecimal", true),
+        0xBA => ("Semicolon", true),
+        0xBB => ("Equal", true),
+        0xBC => ("Comma", true),
+        0xBD => ("Minus", true),
+        0xBE => ("Period", true),
+        0xBF => ("Slash", true),
+        0xC0 => ("Backquote", true),
+        0xDB => ("BracketLeft", true),
+        0xDC => ("Backslash", true),
+        0xDD => ("BracketRight", true),
+        0xDE => ("Quote", true),
+        _ => return None,
+    })
 }
 
 /// 按下之后的毫秒偏移：与安卓 `eventTime - downTime` 同义，用本机单调钟算，不受两机时钟差影响。
@@ -758,5 +1052,91 @@ mod tests {
         let started = Instant::now();
         assert!(elapsed_ms(started) >= 0);
         assert!(elapsed_ms(started) < 1000);
+    }
+
+    /// 本机 `Ctrl` 快捷键：导航三键加两枚开关，其余字母必须留给打字。字母按两种来法都试。
+    #[test]
+    fn local_shortcuts_are_navigation_plus_two_toggles() {
+        let cases = [
+            (b'h', Local::Nav("home")),
+            (b'b', Local::Nav("back")),
+            (b'r', Local::Nav("recents")),
+            (b'm', Local::Audio),
+        ];
+        for (letter, want) in cases {
+            let up = letter.to_ascii_uppercase();
+            let vk = 0x41 + u32::from(up - b'A');
+            assert_eq!(local_key(Key::Other(vk)), Some(want), "Ctrl+{}", letter as char);
+            assert_eq!(local_key(Key::Char(letter as char)), Some(want));
+            assert_eq!(local_key(Key::Char(up as char)), Some(want), "CapsLock 也认");
+        }
+        // 直通只有 Windows 有换算，别的系统上 Ctrl+D 得留给打字
+        assert_eq!(local_key(Key::Char('d')).is_some(), DIRECT, "Ctrl+D 随平台");
+        assert_eq!(local_key(Key::Other(0x45)), None, "Ctrl+E 是别人的键");
+        assert_eq!(local_key(Key::Enter), None);
+    }
+
+    /// 裸按键与组合键的分界：会自己补一个可打印字符的键，裸按时归文本帧（返回 `None`），
+    /// 带 Ctrl/Alt/Win 才发键位帧；不产字符的键任何时候都走按键帧。
+    #[test]
+    fn bare_printable_keys_defer_to_the_text_frame() {
+        assert_eq!(web_key(Key::Other(0x41), false), None, "裸 A 由 Char 负责");
+        assert_eq!(web_key(Key::Other(0x41), true), Some("KeyA"), "Ctrl+A 得发键位");
+        assert_eq!(web_key(Key::Other(0xBA), false), None);
+        assert_eq!(web_key(Key::Other(0xBA), true), Some("Semicolon"));
+        assert_eq!(web_key(Key::Space, false), None, "空格也补 Char");
+        assert_eq!(web_key(Key::Space, true), Some("Space"));
+        assert_eq!(web_key(Key::Enter, false), Some("Enter"));
+        assert_eq!(web_key(Key::Up, false), Some("ArrowUp"));
+        assert_eq!(web_key(Key::F(5), false), Some("F5"));
+        assert_eq!(web_key(Key::F(0), false), None, "F(0) 不存在，不能翻成 F1");
+        assert_eq!(web_key(Key::Char('a'), false), None, "字符压根不走这条");
+        // 修饰键本身只是一种状态，不是一次输入
+        assert_eq!(web_key(Key::Other(0x11), true), None);
+        assert_eq!(web_key(Key::Other(0x5B), true), None);
+    }
+
+    /// 键位名要和安卓 `WebKeyMap` 那张表逐字对上：拼错一个字母不会报错，只会变成一次空操作。
+    #[test]
+    fn web_key_names_are_the_android_table() {
+        assert_eq!(web_key(Key::Other(0x30), true), Some("Digit0"));
+        assert_eq!(web_key(Key::Other(0x39), true), Some("Digit9"));
+        assert_eq!(web_key(Key::Other(0x5A), true), Some("KeyZ"));
+        assert_eq!(web_key(Key::Other(0x60), true), Some("Numpad0"));
+        assert_eq!(web_key(Key::Other(0x6E), true), Some("NumpadDecimal"));
+        assert_eq!(web_key(Key::Other(0xBF), true), Some("Slash"));
+        assert_eq!(web_key(Key::Other(0xDE), true), Some("Quote"));
+        assert_eq!(web_key(Key::PageDown, true), Some("PageDown"));
+        assert_eq!(web_key(Key::ContextMenu, false), Some("ContextMenu"));
+    }
+
+    #[cfg(windows)]
+    fn key_event(key: Key, shift: bool, ctrl: bool) -> KeyEvent {
+        KeyEvent { key, pressed: true, shift, ctrl, alt: false, meta: false }
+    }
+
+    /// 直通换算的边界：裸的物理键要算得出字符，具名键与组合键不算。
+    ///
+    /// 只断言「算出来是个非控制字符」，不断言是哪个字符——那本该随本机键盘布局变，
+    /// 俄语布局按 A 出 `ф` 才是对的行为。
+    #[cfg(windows)]
+    #[test]
+    fn raw_char_follows_the_physical_layout() {
+        for vk in [0x41u32, 0x5A] {
+            let value = raw_char(&key_event(Key::Other(vk), false, false));
+            let Some(text) = value else {
+                panic!("虚拟键 {vk:02X} 在当前布局里算不出字符");
+            };
+            assert!(!text.is_empty(), "{vk:02X} 算出了空串");
+            assert!(text.chars().all(|ch| !ch.is_control()), "{vk:02X} → {text:?} 是控制字符");
+            assert!(
+                raw_char(&key_event(Key::Other(vk), true, false)).is_some(),
+                "{vk:02X} 加 Shift 也该出字"
+            );
+            assert_eq!(raw_char(&key_event(Key::Other(vk), false, true)), None, "Ctrl 组合不是字符");
+        }
+        assert_eq!(raw_char(&key_event(Key::Enter, false, false)), None, "具名键不产字符");
+        assert_eq!(raw_char(&key_event(Key::Up, false, false)), None);
+        assert_eq!(raw_char(&key_event(Key::Char('a'), false, false)), None, "字符事件不走这条");
     }
 }

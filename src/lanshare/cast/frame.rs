@@ -5,7 +5,7 @@
 //! 视频载荷是带起始码的 Annex-B，不切 SPS/PPS、不封装 fMP4——手机端拿它直接喂 MediaCodec，
 //! 电脑端拿 openh264 解，两侧都不需要容器时间线。
 //!
-//! 类型号两端共用一套，`5/7/9/10/11` 只允许观看端 → 被控端，`1/2/3/4/8` 只允许被控端 → 观看端，
+//! 类型号两端共用一套，`5/7/9/10/11/12/13` 只允许观看端 → 被控端，`1/2/3/4/8` 只允许被控端 → 观看端，
 //! `6`（结束）双向。收到不认识的类型照长度跳过，这样新版本加帧不会拆掉旧会话的台。
 
 use serde_json::json;
@@ -28,9 +28,10 @@ pub const TYPE_TOUCH: i32 = 5;
 pub const TYPE_STOP: i32 = 6;
 /// 观看端 → 被控端：要一个关键帧，长度 0（安卓侧按 500ms 限流）。
 pub const TYPE_KEY_FRAME_REQUEST: i32 = 7;
-/// 被控端 → 观看端：`{"enabled":bool,"input":"touch"|"cursor"|...}`，状态变化或每 3 秒推一次。
-/// `input` 是本机的指针输入模型（与网页 `/initConfig` 同名同值），观看端据此决定该给触摸直点
-/// 还是鼠标指针；老版本只发 `enabled`，缺字段就按安卓默认的 `touch` 处理。
+/// 被控端 → 观看端：`{"enabled":bool,"input":"touch"|"cursor"|...,"kb":"ime"|"node"|"none"|...}`，
+/// 状态变化或每 3 秒推一次。`input` 是本机的指针输入模型（与网页 `/initConfig` 同名同值），观看端据此
+/// 决定该给触摸直点还是鼠标指针；`kb` 是对方的远程键盘通道（与网页状态命令同名同值），只用来提示
+/// 「打字现在进不进得去」。老版本缺这两个字段，缺 `input` 按安卓默认的 `touch`、缺 `kb` 按可用处理。
 pub const TYPE_CONTROL_STATUS: i32 = 8;
 /// 观看端 → 被控端：`{"key":"home|back|recents"}`。
 pub const TYPE_KEY: i32 = 9;
@@ -46,6 +47,18 @@ pub const TYPE_AUDIO_MUTE: i32 = 10;
 /// 为什么单独一条帧而不是塞进 `TYPE_TOUCH`：滚轮在 PC 上是独立设备（不动光标就能滚），在安卓
 /// 上得折成手势；混在触控里就得分不清这一笔是「手指在屏上滑」还是「滚轮滚了一格」。
 pub const TYPE_SCROLL: i32 = 11;
+/// 观看端 → 被控端：`{"text":"一段文本"}`，直接进对方当前输入框。
+///
+/// 中文、假名、emoji、Shift 后的大小写与符号都走这一条：这些值系统已经算好（Windows 侧就是
+/// `WM_CHAR`），自己按键码反推只会推出英文布局。字段与安卓 `ScreenCastProtocol.TYPE_TEXT`、
+/// 网页 20 号 `CMD_SCREEN_TEXT` 逐字相同，被控端两条路共用一份 `RemoteKeyboard.sendText`。
+pub const TYPE_TEXT: i32 = 12;
+/// 观看端 → 被控端：`{"type":"down","code":"ArrowUp","key":"","mods":1}`。
+///
+/// 用于不产生字符的键（回车、退格、方向键、翻页）和带 Ctrl/Alt/Win 的组合键。`code` 是网页
+/// `KeyboardEvent.code` 那套键位名（安卓 `WebKeyMap` 只认这个），`mods` 是 1=Ctrl/2=Alt/
+/// 4=Shift/8=Win 的掩码。只发 down：安卓侧不维护按下状态，长按连发由本机的按键重复驱动。
+pub const TYPE_KEY_EVENT: i32 = 13;
 
 /// 反向控制帧上限：触摸 JSON 只有一两百字节，超了就是帧错位，继续读只会把后面所有帧读歪。
 pub const MAX_CONTROL_FRAME: i32 = 64 * 1024;
@@ -182,6 +195,20 @@ pub fn scroll(x: f64, y: f64, dx: f64, dy: f64) -> Vec<u8> {
     json!({ "x": x, "y": y, "dx": dx, "dy": dy }).to_string().into_bytes()
 }
 
+/// 一段文本：中文、符号、Shift 后的大小写都由系统算好了，整段送进对方当前输入框。
+pub fn text(value: &str) -> Vec<u8> {
+    json!({ "text": value }).to_string().into_bytes()
+}
+
+/// 一次按键。`code` 是网页 `KeyboardEvent.code` 那套键位名（对方 `WebKeyMap` 只认它），
+/// `mods` 为 1=Ctrl、2=Alt、4=Shift、8=Win。
+///
+/// `key` 恒为空：会走到这一帧的只有不产生字符的键和带 Ctrl/Alt/Win 的组合键，两种情况对方都不读
+/// `key`（可打印字符另有 [`text`] 那条路）。字段保留是为了与网页 21 号命令同形，少一份解析分支。
+pub fn key_event(code: &str, mods: u8) -> Vec<u8> {
+    json!({ "type": "down", "code": code, "key": "", "mods": mods }).to_string().into_bytes()
+}
+
 /// 控制状态：`enabled` 之外再报本机输入模型，`None` 就不带这个字段（老版本形态不变）。
 pub fn status(enabled: bool, input: Option<&str>) -> Vec<u8> {
     match input {
@@ -272,6 +299,25 @@ mod tests {
     fn key_json() {
         let value: serde_json::Value = serde_json::from_slice(&key("home")).unwrap();
         assert_eq!(value["key"], "home");
+    }
+
+    /// 文本与按键 JSON 的键名要和安卓 `RemoteKeyboard`（以及网页 20/21 号命令）逐字对齐：
+    /// 写错一个键，表现只是「打字没反应」，最难查。
+    #[test]
+    fn text_and_key_event_json_match_android() {
+        let value: serde_json::Value = serde_json::from_slice(&text("你好")).unwrap();
+        assert_eq!(value["text"], "你好");
+        assert_eq!(value.as_object().unwrap().len(), 1);
+
+        let arrow: serde_json::Value = serde_json::from_slice(&key_event("ArrowUp", 0)).unwrap();
+        assert_eq!(arrow["type"], "down");
+        assert_eq!(arrow["code"], "ArrowUp");
+        assert_eq!(arrow["key"], "");
+        assert_eq!(arrow["mods"], 0);
+        // 组合键的修饰掩码按安卓 WebKeyMap 的位：1=Ctrl 2=Alt 4=Shift 8=Win，Ctrl+Shift+Z = 5
+        let combo: serde_json::Value = serde_json::from_slice(&key_event("KeyZ", 1 | 4)).unwrap();
+        assert_eq!(combo["mods"], 5);
+        assert_eq!(combo.as_object().unwrap().len(), 4);
     }
 
     /// 滚轮与状态 JSON 同样要和安卓逐字对齐：`dy` 符号弄反，表现是「往上滑却往下滚」。

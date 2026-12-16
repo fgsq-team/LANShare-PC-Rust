@@ -5,8 +5,8 @@
 //!   同意之后才交回句柄；拒绝、超时、链路错误都以 `Err(中文原因)` 的形式回给 UI；
 //! - 一条读线程把 `TYPE_VIDEO_*` 帧喂进 openh264，转成 RGBA、按界面画布的实际尺寸
 //!   等比缩小之后放进**单槽**最新帧——界面画不过来时旧帧直接覆盖，宁可少一帧也绝不越看越延迟；
-//! - UI 侧按需写 `TYPE_TOUCH` / `TYPE_KEY` / `TYPE_KEY_FRAME_REQUEST` / `TYPE_AUDIO_MUTE`，
-//!   并在每次重排后回灌画布尺寸（[`View::set_display_size`]）。
+//! - UI 侧按需写 `TYPE_TOUCH` / `TYPE_KEY` / `TYPE_TEXT` / `TYPE_KEY_EVENT` /
+//!   `TYPE_KEY_FRAME_REQUEST` / `TYPE_AUDIO_MUTE`，并在每次重排后回灌画布尺寸（[`View::set_display_size`]）。
 //!
 //! 缩放放在解码线程而不是 UI 线程，是因为上屏那步（`windui::render::Image::from_rgba`）
 //! 是逐像素预乘、只能在 UI 线程做：平板原始 1348x2160 要 11.8ms/帧，缩到窗口实际尺寸
@@ -16,7 +16,7 @@
 //! （`TYPE_AUDIO_MUTE`）关掉时不再解码入队，同时告诉对方停掉采集与编码。同时看多台时只放
 //! 一路声音（见 `super::dial` 与 `mute_others`），否则每台都在往同一块声卡灌流，CPU 与耳朵都吵。
 
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -36,6 +36,9 @@ use crate::web::cast::scale::BoxScaler;
 const RESPONSE: Duration = Duration::from_secs(100);
 /// 关键帧请求的最小间隔：与安卓观看端同一道闸，断线重连抖动时不至于把对方刷屏。
 const KEY_REQUEST_GAP: Duration = Duration::from_millis(500);
+/// 对方 `TYPE_CONTROL_STATUS` 里 `kb` 的编码：`ime`→1、`node`→2、`none`→3，没报=0。
+/// 界面只关心「打字现在进不进得去」，所以只把 `none` 单独拎出来当常量。
+const KB_NONE: u8 = 3;
 
 /// 解码好的一帧画面（RGBA 紧排），投屏窗按 `seq` 判断是不是新帧。
 /// 尺寸是**发给界面的那份**，可能已按画布缩过（见 `decode_to_picture`），不一定等于对方屏幕。
@@ -55,6 +58,8 @@ pub struct View {
     latest: Mutex<Option<Picture>>,
     /// 对方是否开放反向控制，由 `TYPE_CONTROL_STATUS` 刷新（默认关，等对方报状态）。
     control: AtomicBool,
+    /// 对方的远程键盘通道（见 `KB_NONE`），同样由 `TYPE_CONTROL_STATUS` 的 `kb` 刷新。
+    keyboard: AtomicU8,
     /// 触控采样自增序号：对方按它自检丢点。
     seq: AtomicI64,
     started: Instant,
@@ -99,6 +104,7 @@ impl View {
             stop: Arc::new(AtomicBool::new(false)),
             latest: Mutex::new(None),
             control: AtomicBool::new(false),
+            keyboard: AtomicU8::new(0),
             seq: AtomicI64::new(1),
             started: Instant::now(),
             keyed_at: Mutex::new(Instant::now() - KEY_REQUEST_GAP),
@@ -128,9 +134,15 @@ impl View {
         self.device.clone()
     }
 
-    /// 对方是否开放了反向控制（界面据此决定触控是否可点、徽标显示什么）。
+    /// 对方是否开放了反向控制（只用来驱动徽标和按键提示：触摸照发，让对方自己弹授权引导）。
     pub fn control_enabled(&self) -> bool {
         self.control.load(Ordering::Acquire)
+    }
+
+    /// 对方现在的键盘通道能不能吃下打字。对方没报过 `kb`（老版本）时按可用处理——
+    /// 这时候瞎提示一句「对方键盘未就绪」只会让人以为是本机的问题。
+    pub fn keyboard_usable(&self) -> bool {
+        self.keyboard.load(Ordering::Acquire) != KB_NONE
     }
 
     /// 取走当前最新一帧：没有新画面就返回 `None`，界面保持上一帧不清空。
@@ -183,6 +195,16 @@ impl View {
     /// 安卓导航键（桌面 / 返回 / 最近任务）：只有被控端是安卓时才有意义。
     pub fn key(&self, name: &str) -> std::io::Result<()> {
         frame::write(&self.conn, frame::TYPE_KEY, &frame::key(name))
+    }
+
+    /// 一段文本送进对方当前输入框（中文、符号、Shift 后的大小写都在这条路上）。
+    pub fn text(&self, value: &str) -> std::io::Result<()> {
+        frame::write(&self.conn, frame::TYPE_TEXT, &frame::text(value))
+    }
+
+    /// 一次按键：`code` 用网页 `KeyboardEvent.code` 的键位名，`mods` 是 1=Ctrl/2=Alt/4=Shift/8=Win。
+    pub fn key_event(&self, code: &str, mods: u8) -> std::io::Result<()> {
+        frame::write(&self.conn, frame::TYPE_KEY_EVENT, &frame::key_event(code, mods))
     }
 
     /// 要一个关键帧（画面花了、或刚切到新解码器时），按 500ms 限流。
@@ -317,11 +339,19 @@ fn read_loop(view: Arc<View>) {
                 }
             }
             frame::TYPE_CONTROL_STATUS => {
-                let enabled = serde_json::from_slice::<serde_json::Value>(&unit.payload)
-                    .ok()
+                let status = serde_json::from_slice::<serde_json::Value>(&unit.payload).ok();
+                let enabled = status
+                    .as_ref()
                     .and_then(|value| value.get("enabled").and_then(serde_json::Value::as_bool))
                     .unwrap_or(false);
                 view.control.store(enabled, Ordering::Release);
+                // 键盘通道只用来决定要不要提示「打字进不去」：`none` 之外（含对方没发这个字段
+                // 的老版本、以及认不出的新取值）一律按可用记，宁可少提示也不要误报
+                let blocked = status
+                    .as_ref()
+                    .and_then(|value| value.get("kb").and_then(serde_json::Value::as_str))
+                    == Some("none");
+                view.keyboard.store(if blocked { KB_NONE } else { 0 }, Ordering::Release);
             }
             frame::TYPE_STOP => {
                 reason = "对方发了 STOP";
@@ -441,6 +471,7 @@ mod tests {
             stop: Arc::new(AtomicBool::new(false)),
             latest: Mutex::new(None),
             control: AtomicBool::new(false),
+            keyboard: AtomicU8::new(0),
             seq: AtomicI64::new(1),
             started: Instant::now(),
             keyed_at: Mutex::new(Instant::now()),
