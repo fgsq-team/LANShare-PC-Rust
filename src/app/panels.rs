@@ -32,10 +32,16 @@ impl ChatApp {
 
     /// 用户在投屏弹框里做了决定。拒绝也要走完 `cast::resolve`：那条连接正堵在
     /// 对端等 `1102/1103`，不答复就只能靠 90 秒超时收尾。
-    pub(super) fn resolve_cast(&mut self, key: u64, accept: bool) {
-        crate::lanshare::cast::resolve(key, accept);
+    /// `remember` 只随「同意」生效——勾了又不点同意不算授权（安卓 `ScreenCastControlRequestActivity`
+    /// 里同样是 `if (agree && keep.isChecked())`）。
+    pub(super) fn resolve_cast(&mut self, key: u64, accept: bool, remember: bool) {
+        crate::lanshare::cast::resolve(key, accept, accept && remember);
         self.casts.retain(|(pending, _)| *pending != key);
-        self.notice = Some(if accept { "已同意对方的投屏请求".to_owned() } else { "已拒绝这次投屏请求".to_owned() });
+        self.notice = Some(match (accept, remember) {
+            (true, true) => "已同意对方的投屏请求，以后这台设备不再询问".to_owned(),
+            (true, false) => "已同意对方的投屏请求".to_owned(),
+            (false, _) => "已拒绝这次投屏请求".to_owned(),
+        });
         self.touch();
     }
 

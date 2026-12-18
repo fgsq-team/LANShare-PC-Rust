@@ -16,7 +16,7 @@ pub mod manager;
 pub mod version;
 
 // 兼容旧扁平路径：本文件与外部仍以 device/tcp/udp/legacy/nets、fsend4/fsrv4/… 直呼其名
-pub use manager::{device, legacy, nets, tcp, udp};
+pub use manager::{device, legacy, mdns, nets, tcp, udp};
 pub use version::{fsend4, fsend5, fsrv4, fsrv5, resume};
 
 use std::collections::{HashMap, VecDeque};
@@ -104,6 +104,14 @@ pub struct Engine {
     udp: Mutex<Option<Arc<UdpSocket>>>,
     /// IPv6 专用 UDP socket（Linux 双栈主 socket 已涵盖，这里为空）；Windows/macOS 下与 IPv4 各一条。
     udp6: Mutex<Option<Arc<UdpSocket>>>,
+    /// 「设备搜索模式」里 UDP 那条通道该不该跑。与 `stopping` 分开：切模式只拆一条通道，
+    /// 程序本身还在；两个标志任一为假，收包与心跳广播线程就收工。
+    udp_channel: Mutex<bool>,
+    /// 同上，mDNS 那条通道。
+    mdns_channel: Mutex<bool>,
+    /// 上一次真正落到通道上的搜索模式。配置里的当前值拿不到「旧值」（`set_config` 已经写进去了），
+    /// 所以单独记一份，用它判断是否要清在线表。
+    applied_mode: Mutex<i32>,
     listener: Mutex<Option<Arc<std::net::TcpListener>>>,
     pending: Mutex<HashMap<u64, PendingAccept>>,
     offer_seq: AtomicU64,
@@ -111,11 +119,15 @@ pub struct Engine {
     /// 正在进行的传输，传输结束时按它向网页播报（原版是在收发代码里就地推 WS）。
     active: Mutex<HashMap<String, TransferInfo>>,
     workers: Mutex<Vec<JoinHandle<()>>>,
+    /// 两条发现通道各自的线程句柄，单独放着：切模式要能只拆这一条再重起。
+    udp_workers: Mutex<Vec<JoinHandle<()>>>,
+    mdns_workers: Mutex<Vec<JoinHandle<()>>>,
     history: Mutex<Option<HistoryDb>>,
 }
 
 impl Engine {
     fn with_config(config: Config) -> Self {
+        let mode = config::normalize_discovery_mode(config.discovery_mode);
         Self {
             config: RwLock::new(config),
             devices: Mutex::new(DeviceTable::new()),
@@ -125,12 +137,19 @@ impl Engine {
             stopping: (Mutex::new(false), Condvar::new()),
             udp: Mutex::new(None),
             udp6: Mutex::new(None),
+            // 开关按配置里的模式预置：这样「仅 mDNS」下 `udp::send_*` 会直接拒发，而单元测试
+            // 用默认配置（混合）搭场景时照旧能发，不必先把通道拉起来。
+            udp_channel: Mutex::new(config::discovery_uses_udp(mode)),
+            mdns_channel: Mutex::new(config::discovery_uses_mdns(mode)),
+            applied_mode: Mutex::new(mode),
             listener: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
             offer_seq: AtomicU64::new(1),
             cancels: Mutex::new(HashMap::new()),
             active: Mutex::new(HashMap::new()),
             workers: Mutex::new(Vec::new()),
+            udp_workers: Mutex::new(Vec::new()),
+            mdns_workers: Mutex::new(Vec::new()),
             history: Mutex::new(None),
         }
     }
@@ -156,9 +175,20 @@ impl Engine {
         }
         engine.refresh_local();
         // 句柄先落地再收线程，别让 workers 的锁跨到返回处
+        let mode = engine.config().discovery_mode;
         {
             let mut workers = engine.workers.lock().expect("线程表锁未被污染");
-            workers.extend(udp::spawn(Arc::clone(&engine)));
+            // UDP 既管发现也管局域网消息，「仅 mDNS」那档整条停掉（口径同安卓）
+            if config::discovery_uses_udp(mode) {
+                let mut handles = engine.udp_workers.lock().expect("UDP 线程表锁未被污染");
+                handles.extend(udp::spawn(Arc::clone(&engine)));
+            }
+            // mDNS 与 UDP 并行，对应安卓端默认的 `HYBRID` 模式：两条通道发现的是同一批设备，
+            // 按 uuid 归并，任一条不通还有另一条兜着（绑不上 5353 时本通道自动缺席）。
+            if config::discovery_uses_mdns(mode) {
+                let mut handles = engine.mdns_workers.lock().expect("mDNS 线程表锁未被污染");
+                handles.extend(mdns::spawn(Arc::clone(&engine)));
+            }
             workers.extend(tcp::spawn(Arc::clone(&engine)));
         }
         engine
@@ -183,7 +213,9 @@ impl Engine {
         *self.udp.lock().expect("UDP 锁未被污染") = None;
         *self.udp6.lock().expect("UDP6 锁未被污染") = None;
         // 收包线程带着读超时轮询停止标志，这里逐个 join；先取出句柄避免握锁等待
-        let handles = std::mem::take(&mut *self.workers.lock().expect("线程表锁未被污染"));
+        let mut handles = std::mem::take(&mut *self.workers.lock().expect("线程表锁未被污染"));
+        handles.append(&mut std::mem::take(&mut *self.udp_workers.lock().expect("UDP 线程表锁未被污染")));
+        handles.append(&mut std::mem::take(&mut *self.mdns_workers.lock().expect("mDNS 线程表锁未被污染")));
         for handle in handles {
             let _ = handle.join();
         }
@@ -222,6 +254,79 @@ impl Engine {
 
     pub fn unique_uuid(&self) -> String {
         self.config().unique_uuid
+    }
+
+    // —— 发现通道（对齐安卓 `DiscoveryManager.applyMode`）——————————————————
+
+    /// UDP 通道是否处于「应当运行」状态。收包、心跳广播、发消息都看这一位。
+    pub fn udp_channel_on(&self) -> bool {
+        *self.udp_channel.lock().expect("UDP 通道开关锁未被污染")
+    }
+
+    /// mDNS 通道是否处于「应当运行」状态。
+    pub fn mdns_channel_on(&self) -> bool {
+        *self.mdns_channel.lock().expect("mDNS 通道开关锁未被污染")
+    }
+
+    /// 把两条发现通道对齐到配置里的 `discovery_mode`，语义照安卓 `DiscoveryManager.applyMode`：
+    /// 模式真变了才整体清空在线表（旧通道攒下的条目——尤其 mDNS 那批 `can_remove == false`、
+    /// 不受 20 秒心跳超时约束的——不清就会永远赖在列表里），再幂等启停：已经合状态的那条不动，
+    /// 不因为反复点保存就把套接字拆了重来。
+    ///
+    /// 返回模式是否发生变化。收包线程最多 300ms 轮询一次标志，join 很快，UI 线程直接等得起。
+    pub fn sync_discovery(self: &Arc<Self>) -> bool {
+        let mode = config::normalize_discovery_mode(self.config().discovery_mode);
+        let changed = {
+            let mut applied = self.applied_mode.lock().expect("搜索模式记录锁未被污染");
+            let changed = *applied != mode;
+            *applied = mode;
+            changed
+        };
+        if changed {
+            self.clear_devices();
+        }
+        let want_udp = config::discovery_uses_udp(mode);
+        if self.udp_channel_on() != want_udp {
+            self.set_udp_channel(want_udp);
+        }
+        let want_mdns = config::discovery_uses_mdns(mode);
+        if self.mdns_channel_on() != want_mdns {
+            self.set_mdns_channel(want_mdns);
+        }
+        if changed {
+            // 文案与安卓 `设备搜索模式已应用: N` 保持一致，两端日志好对照
+            crate::utils::trace_log::trace(&format!("设备搜索模式已应用: {mode}"));
+        }
+        changed
+    }
+
+    /// 关：先落标志（线程下一轮读超时就会自己收工），join 干净，再收回套接字——套接字一没，
+    /// `udp::send_*` 也发不出去，正是「仅 mDNS」那档要的效果。
+    /// 开：先置标志再起线程，反过来的话新线程一进门看到旧标志就直接退出了。
+    fn set_udp_channel(self: &Arc<Self>, on: bool) {
+        *self.udp_channel.lock().expect("UDP 通道开关锁未被污染") = on;
+        let stale = std::mem::take(&mut *self.udp_workers.lock().expect("UDP 线程表锁未被污染"));
+        for handle in stale {
+            let _ = handle.join();
+        }
+        if on {
+            *self.udp_workers.lock().expect("UDP 线程表锁未被污染") = udp::spawn(Arc::clone(self));
+            return;
+        }
+        *self.udp.lock().expect("UDP 锁未被污染") = None;
+        *self.udp6.lock().expect("UDP6 锁未被污染") = None;
+    }
+
+    /// mDNS 那条通道同上；关闭时线程退出会自己广播 good-bye 并摘掉本通道发现的设备。
+    fn set_mdns_channel(self: &Arc<Self>, on: bool) {
+        *self.mdns_channel.lock().expect("mDNS 通道开关锁未被污染") = on;
+        let stale = std::mem::take(&mut *self.mdns_workers.lock().expect("mDNS 线程表锁未被污染"));
+        for handle in stale {
+            let _ = handle.join();
+        }
+        if on {
+            *self.mdns_workers.lock().expect("mDNS 线程表锁未被污染") = mdns::spawn(Arc::clone(self));
+        }
     }
 
     // —— 事件队列 ——————————————————————————————————————————
@@ -304,6 +409,14 @@ impl Engine {
 
     pub fn forget_device(&self, device: &Device) {
         if self.devices.lock().expect("设备表锁未被污染").remove(device) {
+            self.publish(NetEvent::Devices(self.devices()));
+        }
+    }
+
+    /// 清空整张在线表并播报空列表，对应安卓 `DeviceManager.clearOnLineDevices`。
+    /// 切搜索模式时调用：新旧通道发现的设备不保证还能续上，整表重来得最干净。
+    pub fn clear_devices(&self) {
+        if self.devices.lock().expect("设备表锁未被污染").clear() {
             self.publish(NetEvent::Devices(self.devices()));
         }
     }
@@ -909,6 +1022,83 @@ mod tests {
         config.allow_same_host_test = true;
         let engine = Arc::new(Engine::for_test(config));
         engine
+    }
+
+    /// 切「设备搜索模式」的三条语义，逐条对着安卓 `DiscoveryManager.applyMode`：
+    /// 值变了才清在线表、按目标状态幂等启停通道、同值重复应用是空操作。
+    #[test]
+    fn switching_discovery_mode_rearranges_channels_and_clears_the_list() {
+        let engine = engine();
+        let seed = || Device { ip: "10.0.0.9".to_string(), port: 5856, uuid: "phone".to_string(), ..Default::default() };
+        engine.touch_device(seed());
+        assert_eq!(engine.devices().len(), 1);
+        let mut next = engine.config();
+        next.discovery_mode = config::DISCOVERY_UDP;
+        engine.set_config(next);
+        assert!(engine.sync_discovery(), "模式变了要报出来");
+        assert!(engine.devices().is_empty(), "换模式先清空在线表，靠新通道重找");
+        assert!(engine.udp_channel_on() && !engine.mdns_channel_on(), "仅 UDP 就该把 mDNS 那条拆掉");
+        // 用户再点一次保存：模式没变，既不该报变化，也不该把刚发现的设备又清一遍
+        engine.touch_device(seed());
+        assert!(!engine.sync_discovery(), "同值重复应用是空操作");
+        assert_eq!(engine.devices().len(), 1, "没变化就别清用户的在线表");
+        assert!(!engine.mdns_channel_on());
+    }
+
+    /// 三档各自的通道开关（`for_test` 不起线程，所以这里只看标志位）。
+    #[test]
+    fn each_discovery_mode_marks_only_its_own_channels() {
+        for (mode, udp, mdns) in [
+            (config::DISCOVERY_UDP, true, false),
+            (config::DISCOVERY_MDNS, false, true),
+            (config::DISCOVERY_HYBRID, true, true),
+            // 手改坏的 ini 值由 `with_config` 归一，最差也不该两条一起关
+            (7, true, true),
+        ] {
+            let mut config = Config::default();
+            config.discovery_mode = mode;
+            let engine = Arc::new(Engine::for_test(config));
+            assert_eq!((engine.udp_channel_on(), engine.mdns_channel_on()), (udp, mdns), "mode={mode}");
+        }
+    }
+
+    /// 切模式的端到端探针，不进常规回归（要真绑套接字、真发组播）：
+    /// `cargo test --lib lanshare::tests::probe_discovery_mode_switch -- --ignored --nocapture`
+    ///
+    /// 单元测试只看标志位，这条验的是三件只有跑起来才知道的事：关掉的通道线程真的退出、
+    /// UDP 套接字真的被收回（`udp()` 为空即消息发不出去）、重开的通道真的又能收发。
+    #[test]
+    #[ignore]
+    fn probe_discovery_mode_switch() {
+        let mut config = Config::default();
+        config.save_path = std::env::temp_dir().join(format!("lanshare-mdns-mode-{}", std::process::id())).to_string_lossy().into_owned();
+        config.unique_uuid = "mode-probe".to_string();
+        // 用测试端口，别去抢正在跑的那个客户端
+        config.tcp_port = 5959;
+        config.udp_port = 5960;
+        config.discovery_mode = config::DISCOVERY_MDNS;
+        let engine = Engine::start(config);
+        assert!(engine.mdns_channel_on() && !engine.udp_channel_on());
+        assert!(engine.udp().is_none(), "仅 mDNS 时不该有 UDP 套接字");
+        std::thread::sleep(Duration::from_millis(600));
+
+        let switch = |mode: i32| {
+            let mut next = engine.config();
+            next.discovery_mode = mode;
+            engine.set_config(next);
+            engine.sync_discovery()
+        };
+        assert!(switch(config::DISCOVERY_HYBRID), "换档要报变化");
+        assert!(engine.udp().is_some(), "混合模式得把 UDP 那条补回来");
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(!switch(config::DISCOVERY_HYBRID), "同值重复应用是空操作");
+        assert!(switch(config::DISCOVERY_UDP));
+        assert!(engine.udp().is_some() && engine.udp_channel_on());
+        assert!(!engine.mdns_channel_on(), "仅 UDP 时 mDNS 通道该关（线程退出前会广播 good-bye）");
+        // 换档清过表，所以此刻在线表只剩别的通道重新发现的
+        std::thread::sleep(Duration::from_millis(1_200));
+        println!("探针结束 · 在线 {}", engine.devices().len());
+        engine.shutdown();
     }
 
     #[test]

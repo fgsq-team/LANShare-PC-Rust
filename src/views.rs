@@ -58,6 +58,8 @@ pub fn root(ui: &Ui, tx: &Sender<Msg>, skin: Skin) -> Element {
         .child(dialogs::free_copy(ui, tx))
         .child(dialogs::picker(ui, tx, skin))
         .child(dialogs::settings(ui, tx))
+        // 设置页里那行「已允许的投屏设备」的二级面板，压在设置面板之上才点得到
+        .child(dialogs::trust_list(ui, tx))
         .child(dialogs::clear_all(ui, tx))
         .child(dialogs::access_detail(ui, tx))
         .child(dialogs::delete_file(ui, tx))

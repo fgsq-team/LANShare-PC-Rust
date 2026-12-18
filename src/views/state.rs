@@ -191,6 +191,17 @@ impl PickRow {
     }
 }
 
+/// 设置页「已允许的投屏设备」里的一行。`uuid` 兼当行键与「解除」要带回的键。
+///
+/// 到期天数在建行时就算成文案：信号值不变就不重画，而「还剩几天」这种粒度按天变的数
+/// 不值得为此单独跑定时器。
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrustRow {
+    pub uuid: String,
+    pub name: String,
+    pub subtitle: String,
+}
+
 /// 选择器里的一格待发图片预览。
 ///
 /// 为什么把「就绪态」也塞进数据里（而不是行构建时现问缓存）：`host_signal` 只在信号
@@ -485,6 +496,9 @@ pub fn merged_rows(app: &ChatApp) -> Vec<ThreadRow> {
         .collect()
 }
 
+/// 投屏确认框当前显示的那条请求号；`cast` 的请求号从 0 递增，所以要一个取不到的值当「没有请求」。
+const NO_CAST_KEY: u64 = u64::MAX;
+
 /// 只在真的变化时写入：`Signal::set` 无条件自增版本，省掉这次比较就要付出整棵子树重建。
 fn put<T: PartialEq + Clone + 'static>(sig: Signal<T>, value: T) {
     if sig.get() != value {
@@ -562,8 +576,19 @@ pub struct Ui {
     pub cast_open: Signal<bool>,
     pub cast_title: Signal<String>,
     pub cast_body: Signal<String>,
-    /// 挂起的投屏请求号，「同意 / 拒绝」按钮要带回去。
+    /// 挂起的投屏请求号，「同意 / 拒绝」按钮要带回去；同时充当「这条请求有没有填过」的判据，
+    /// 没请求时是 [`NO_CAST_KEY`]。
     pub cast_key: Signal<u64>,
+    /// 确认框里那个「以后自动允许这台设备」勾选，答完一次就归零。
+    pub cast_trust: Signal<bool>,
+    /// 对端没给稳定标识（uuid 为空）时不画勾选行：连身份都记不住，记住了也没法核对。
+    pub cast_can_trust: Signal<bool>,
+    // —— 投屏免确认白名单 ——
+    pub trust_open: Signal<bool>,
+    /// 设置页那行的计数文案（安卓 `castTrustLabel`：「已允许 N 台设备」/「暂无」）。
+    pub trust_label: Signal<String>,
+    /// 管理框里的行表，`uuid` 是「解除」要带回的键。
+    pub trust_rows: Signal<Vec<TrustRow>>,
     // —— 网页服务 ——
     /// 侧栏那个「开启网页功能」勾选框。改了立即落盘，不等保存设置。
     pub web_service: Signal<bool>,
@@ -596,6 +621,9 @@ pub struct Ui {
     pub pick_thumbs: Signal<Vec<PickThumb>>,
     pub pick_rows: Signal<Vec<PickRow>>,
     pub settings_open: Signal<bool>,
+    /// 设置对话框当前停在哪个 tab（通用 / 网络与传输 / 外观 / 安全）。只在运行期存活，
+    /// 不进 `Config`：关掉重开还停在上次那一页，比每次跳回「通用」少一次点击。
+    pub settings_tab: Signal<usize>,
     /// 「清空所有消息」确认框的开关。
     pub clear_all_open: Signal<bool>,
     // —— 「删除文件」确认框 ——
@@ -625,6 +653,9 @@ pub struct Ui {
     pub f_udp: Signal<String>,
     pub f_web_service: Signal<bool>,
     pub f_open_web_service: Signal<bool>,
+    /// 设备搜索模式（0=仅 UDP，1=仅 mDNS，2=混合），与配置 `discovery_mode` 同取值，
+    /// 三档顺序和安卓设置里那个单选对话框一致。
+    pub f_discovery_mode: Signal<usize>,
     pub f_font_family: Signal<String>,
     pub f_font_size: Signal<String>,
     pub f_enc_data: Signal<bool>,
@@ -638,6 +669,9 @@ pub struct Ui {
     pub f_hide_on_close: Signal<bool>,
     /// 资源管理器右键菜单开关（原版 `contextMenu`）。
     pub f_context_menu: Signal<bool>,
+    /// 开机自启开关（原版 `auto_start`）。落点是当前用户的启动项，不是全局，
+    /// 所以不需要管理员权限；挂载时机在保存设置那一刻，见 `utils::autostart`。
+    pub f_autostart: Signal<bool>,
     pub f_theme: Signal<usize>,
     /// 当前配色档案。气泡里那些按档烘进去的定色不随 `ThemeHandle` 走，主题一换
     /// 就必须整棵重烘，所以把它也做成信号，交给根节点 `host_signal` 重建。
@@ -685,7 +719,12 @@ impl Ui {
             cast_open: signal(false),
             cast_title: signal(String::new()),
             cast_body: signal(String::new()),
-            cast_key: signal(0u64),
+            cast_key: signal(NO_CAST_KEY),
+            cast_trust: signal(false),
+            cast_can_trust: signal(false),
+            trust_open: signal(false),
+            trust_label: signal(String::new()),
+            trust_rows: signal(Vec::new()),
             web_service: signal(false),
             web_url: signal(String::new()),
             grant_open: signal(false),
@@ -705,6 +744,7 @@ impl Ui {
             pick_thumbs: signal(Vec::new()),
             pick_rows: signal(Vec::new()),
             settings_open: signal(false),
+            settings_tab: signal(0usize),
             clear_all_open: signal(false),
             delete_file_open: signal(false),
             delete_file_body: signal(String::new()),
@@ -722,6 +762,7 @@ impl Ui {
             f_udp: signal(String::new()),
             f_web_service: signal(false),
             f_open_web_service: signal(false),
+            f_discovery_mode: signal(2usize),
             f_font_family: signal(String::new()),
             f_font_size: signal(String::new()),
             f_enc_data: signal(false),
@@ -731,6 +772,7 @@ impl Ui {
             f_internal_preview: signal(true),
             f_hide_on_close: signal(true),
             f_context_menu: signal(true),
+            f_autostart: signal(false),
             f_theme: signal(0usize),
             skin: signal(app.skin()),
         };
@@ -899,22 +941,30 @@ impl Ui {
     /// 直连投屏确认框。文件接收确认还排着时先不弹，理由同 [`Ui::sync_grant`]：
     /// 两个遮罩叠一起会把下面那框的按钮压到点不到。
     pub fn sync_cast(&self, app: &ChatApp) {
-        match app.pending_cast() {
-            Some((key, device)) if app.pending_offer().is_none() => {
-                put(self.cast_key, key);
-                put(self.cast_title, format!("{} 想查看你的屏幕", device.name));
-                put(
-                    self.cast_body,
-                    format!(
-                        "对方（{}）会通过 LANShare 持续看到本机画面，并能用它的鼠标键盘操作这台电脑。\
-                         同意后窗口顶部会出现「正在共享」横幅，点右侧「停止共享」随时中断。",
-                        if device.ip.is_empty() { "地址未知".to_owned() } else { device.ip.clone() }
-                    ),
-                );
-                put(self.cast_open, true);
-            }
-            _ => put(self.cast_open, false),
+        let Some((key, device)) = app.pending_cast().filter(|_| app.pending_offer().is_none()) else {
+            // 请求号放回哨兵，下次弹框（哪怕是同一条被文件框挤掉后又回来的）重新填一遍正文。
+            // 顺带说明为什么不能用 0 当「没有请求」：`cast` 的请求号从 0 开始递增。
+            put(self.cast_key, NO_CAST_KEY);
+            put(self.cast_open, false);
+            return;
+        };
+        // 换请求才重算。这条分支在请求挂着期间每 200ms 心跳都会走到，若把
+        // put(cast_trust, false) 也放在这里，用户刚勾上的「以后自动允许这台设备」下一拍就被抹掉。
+        if self.cast_key.get() != key {
+            put(self.cast_key, key);
+            put(self.cast_trust, false);
+            put(self.cast_can_trust, !device.uuid.is_empty());
+            put(self.cast_title, format!("{} 想查看你的屏幕", device.name));
+            put(
+                self.cast_body,
+                format!(
+                    "对方（{}）会通过 LANShare 持续看到本机画面，并能用它的鼠标键盘操作这台电脑。\
+                     同意后窗口顶部会出现「正在共享」横幅，点右侧「停止共享」随时中断。",
+                    if device.ip.is_empty() { "地址未知".to_owned() } else { device.ip.clone() }
+                ),
+            );
         }
+        put(self.cast_open, true);
     }
 
     /// 侧栏那行网页入口：勾选框与地址。地址空串就是不显示，判断在 `ChatApp::web_url()` 里。
@@ -983,6 +1033,7 @@ impl Ui {
         put(self.f_udp, config.udp_port.to_string());
         put(self.f_web_service, config.web_service);
         put(self.f_open_web_service, config.open_web_service);
+        put(self.f_discovery_mode, config.discovery_mode.clamp(0, 2) as usize);
         put(self.f_font_family, config.font_family.clone());
         put(self.f_font_size, config.font_size.to_string());
         put(self.f_enc_data, config.enc_data);
@@ -992,7 +1043,32 @@ impl Ui {
         put(self.f_internal_preview, config.use_internal_image_preview);
         put(self.f_hide_on_close, config.hide_on_close);
         put(self.f_context_menu, config.context_menu);
+        put(self.f_autostart, config.autostart);
         put(self.f_theme, ThemePref::from_theme(&config.theme).index());
+        self.sync_trust();
+    }
+
+    /// 投屏免确认白名单：直接从 `cast::trust` 那份文件读，不参与设置页的「保存」——
+    /// 授权是运行期事件，点「解除」就该立刻生效（安卓设置页同样是即点即撤）。
+    pub fn sync_trust(&self) {
+        let granted = crate::lanshare::cast::trust::list();
+        put(
+            self.trust_label,
+            if granted.is_empty() { "暂无".to_owned() } else { format!("已允许 {} 台设备", granted.len()) },
+        );
+        let rows: Vec<TrustRow> = granted
+            .into_iter()
+            .map(|entry| {
+                let subtitle = format!("{} 天后过期 · {}", entry.days_left(), short_uuid(&entry.uuid));
+                TrustRow {
+                    // 对端没填名字时给个占位，与确认框那句「附近的设备」一致
+                    name: if entry.name.is_empty() { "附近的设备".to_owned() } else { entry.name },
+                    subtitle,
+                    uuid: entry.uuid,
+                }
+            })
+            .collect();
+        put(self.trust_rows, rows);
     }
 
     /// 读表单信号，拼出用户改过的配置草稿。端口与字号仍是文本，交给 `ChatApp` 解析校验。
@@ -1009,8 +1085,10 @@ impl Ui {
         config.use_internal_image_preview = self.f_internal_preview.get();
         config.hide_on_close = self.f_hide_on_close.get();
         config.context_menu = self.f_context_menu.get();
+        config.autostart = self.f_autostart.get();
         config.web_service = self.f_web_service.get();
         config.open_web_service = self.f_open_web_service.get();
+        config.discovery_mode = crate::lanshare::config::normalize_discovery_mode(self.f_discovery_mode.get() as i32);
         config.theme = ThemePref::from_index(self.f_theme.get()).as_theme().to_owned();
         FormDraft { config, tcp: self.f_tcp.get(), udp: self.f_udp.get(), font_size: self.f_font_size.get() }
     }
@@ -1026,6 +1104,11 @@ pub struct FormDraft {
 
 fn offer_name(offer: &ReceiveOffer) -> String {
     if offer.device.name.is_empty() { offer.device.ip.clone() } else { offer.device.name.clone() }
+}
+
+/// 设备码截个短：整串 uuid 太长，列表里放不下，但又要能看出「就是这台」，留前 8 位足够对。
+fn short_uuid(uuid: &str) -> String {
+    uuid.chars().take(8).collect()
 }
 
 #[cfg(test)]

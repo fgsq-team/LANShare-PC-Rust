@@ -16,6 +16,32 @@ pub const DEFAULT_FONT_FAMILY: &str = "幼圆";
 /// 默认字号。
 pub const DEFAULT_FONT_SIZE: i32 = 9;
 
+/// 设备搜索模式：只跑 UDP 广播。兼容性最好，且局域网消息本来就走这条通道。
+pub const DISCOVERY_UDP: i32 = 0;
+/// 设备搜索模式：只跑 mDNS/DNS-SD。上下线靠组播通告，比 20 秒心跳超时及时，但 UDP 通道
+/// （含局域网消息）整体停用。
+pub const DISCOVERY_MDNS: i32 = 1;
+/// 设备搜索模式：两条并行、互为兜底，对应安卓 `DiscoveryMode.HYBRID`，也是默认值——
+/// 存量用户升级后行为与只有 UDP 时一致。
+pub const DISCOVERY_HYBRID: i32 = 2;
+/// 搜索模式的默认值（ini 键 `discovery_mode`，与安卓 `DiscoveryMode.DEFAULT` 同档）。
+pub const DEFAULT_DISCOVERY_MODE: i32 = DISCOVERY_HYBRID;
+
+/// 把配置里的搜索模式收敛到 0/1/2，手改坏的值回落到混合，照安卓 `DiscoveryMode.normalize`。
+pub fn normalize_discovery_mode(mode: i32) -> i32 {
+    if matches!(mode, DISCOVERY_UDP | DISCOVERY_MDNS | DISCOVERY_HYBRID) { mode } else { DISCOVERY_HYBRID }
+}
+
+/// 该模式下要不要跑 UDP 通道。
+pub fn discovery_uses_udp(mode: i32) -> bool {
+    matches!(normalize_discovery_mode(mode), DISCOVERY_UDP | DISCOVERY_HYBRID)
+}
+
+/// 该模式下要不要跑 mDNS 通道。
+pub fn discovery_uses_mdns(mode: i32) -> bool {
+    matches!(normalize_discovery_mode(mode), DISCOVERY_MDNS | DISCOVERY_HYBRID)
+}
+
 /// 收到的文件默认存到哪里。
 ///
 /// Windows 与原版一致写 `C:/LANShare/`；类 Unix 上这个串会被当成当前目录里一个
@@ -46,6 +72,9 @@ pub struct Config {
     pub unique_uuid: String,
     pub tcp_port: i32,
     pub udp_port: i32,
+    /// 设备搜索模式：`DISCOVERY_UDP` / `DISCOVERY_MDNS` / `DISCOVERY_HYBRID` 三档之一，
+    /// 对应安卓 `PreConfig.DISCOVERY_MODE`。改动即时生效（见 `Engine::set_config`）。
+    pub discovery_mode: i32,
     /// 消息文本密钥（明文）。
     pub message_key: String,
     /// 文件数据块是否逐字节混淆。
@@ -85,6 +114,9 @@ pub struct Config {
     /// 资源管理器右键菜单「通过LANShare发送」（原版 ini 键名 `contextMenu`，默认开）。
     /// 注册的是静态 shell verb，写入与注销见 `utils::shell_menu`；只写 HKCU，无需管理员。
     pub context_menu: bool,
+    /// 当前用户登录时自动启动（原版 ini 键名 `auto_start`，默认关）。
+    /// 存的是用户意图，真正挂到系统上是保存那一刻的事，见 `utils::autostart`。
+    pub autostart: bool,
 }
 
 impl Default for Config {
@@ -95,6 +127,7 @@ impl Default for Config {
             unique_uuid: String::new(),
             tcp_port: DEFAULT_TCP_PORT,
             udp_port: DEFAULT_UDP_PORT,
+            discovery_mode: DEFAULT_DISCOVERY_MODE,
             // 与 Qt 一样：ini 里放的是密文，运行时的 `message_key` 是解出来的明文
             message_key: derive_message_key(DEFAULT_MESSAGE_KEY),
             enc_data: false,
@@ -111,6 +144,7 @@ impl Default for Config {
             hide_on_close: true,
             force_version: -1,
             context_menu: true,
+            autostart: false,
         }
     }
 }
@@ -248,6 +282,8 @@ impl Config {
         }
         config.tcp_port = get("tcpPort").and_then(|value| value.parse().ok()).unwrap_or(defaults.tcp_port);
         config.udp_port = get("udpPort").and_then(|value| value.parse().ok()).unwrap_or(defaults.udp_port);
+        // 坏值与越界值都回落到混合，别让一个手改错的数字把两条发现通道一起关掉
+        config.discovery_mode = normalize_discovery_mode(get("discovery_mode").and_then(|value| value.trim().parse().ok()).unwrap_or(defaults.discovery_mode));
         config.enc_data = read_bool(get("enc_data"), false);
         config.accept_recv_files = read_bool(get("accept_recv_files"), true);
         config.receive_mute = read_bool(get("receive_mute"), false);
@@ -259,6 +295,7 @@ impl Config {
         config.hide_on_close = read_bool(get("hide_on_close"), true);
         config.force_version = get("force_version").and_then(|value| value.parse().ok()).unwrap_or(defaults.force_version);
         config.context_menu = read_bool(get("contextMenu"), true);
+        config.autostart = read_bool(get("auto_start"), false);
         config.theme = get("theme").unwrap_or_default();
         config.font_family = get("font_family").filter(|value| !value.is_empty()).unwrap_or(defaults.font_family);
         config.font_size = get("font_size").and_then(|value| value.parse().ok()).unwrap_or(defaults.font_size);
@@ -278,6 +315,7 @@ impl Config {
         out.push_str(&format!("uniqueUUid={}\n", self.unique_uuid));
         out.push_str(&format!("tcpPort={}\n", self.tcp_port));
         out.push_str(&format!("udpPort={}\n", self.udp_port));
+        out.push_str(&format!("discovery_mode={}\n", normalize_discovery_mode(self.discovery_mode)));
         out.push_str(&format!("enc_data={}\n", bool_text(self.enc_data)));
         out.push_str(&format!("accept_recv_files={}\n", bool_text(self.accept_recv_files)));
         out.push_str(&format!("receive_mute={}\n", bool_text(self.receive_mute)));
@@ -289,6 +327,7 @@ impl Config {
         out.push_str(&format!("hide_on_close={}\n", bool_text(self.hide_on_close)));
         out.push_str(&format!("force_version={}\n", self.force_version));
         out.push_str(&format!("contextMenu={}\n", bool_text(self.context_menu)));
+        out.push_str(&format!("auto_start={}\n", bool_text(self.autostart)));
         out.push_str(&format!("theme={}\n", self.theme));
         out.push_str(&format!("font_family={}\n", self.font_family));
         out.push_str(&format!("font_size={}\n", self.font_size));
@@ -389,6 +428,19 @@ mod tests {
         assert!(!config.message_key.is_empty());
     }
 
+    /// 三档取值的语义闸：与安卓 `DiscoveryMode.useUdp/useMdns` 逐一对齐，默认混合。
+    #[test]
+    fn discovery_mode_selects_which_channels_run() {
+        let config = Config::parse("");
+        assert_eq!(config.discovery_mode, DISCOVERY_HYBRID, "没这个键时按混合跑，行为与升级前一致");
+        assert!(discovery_uses_udp(DISCOVERY_UDP) && !discovery_uses_mdns(DISCOVERY_UDP));
+        assert!(discovery_uses_mdns(DISCOVERY_MDNS) && !discovery_uses_udp(DISCOVERY_MDNS));
+        assert!(discovery_uses_udp(DISCOVERY_HYBRID) && discovery_uses_mdns(DISCOVERY_HYBRID));
+        assert_eq!(Config::parse("discovery_mode=7\n").discovery_mode, DISCOVERY_HYBRID);
+        assert_eq!(Config::parse("discovery_mode= 1 \n").discovery_mode, DISCOVERY_MDNS);
+        assert_eq!(Config::parse("discovery_mode=混合\n").discovery_mode, DISCOVERY_HYBRID);
+    }
+
     #[test]
     fn render_and_parse_round_trip_preserves_every_field() {
         let mut config = Config::default();
@@ -397,6 +449,7 @@ mod tests {
         config.unique_uuid = "a1b2c3".to_string();
         config.tcp_port = 6000;
         config.udp_port = 6001;
+        config.discovery_mode = DISCOVERY_MDNS;
         config.enc_data = true;
         config.accept_recv_files = false;
         config.theme = "dark".to_string();
@@ -406,6 +459,7 @@ mod tests {
         config.open_web_service = true;
         config.use_internal_image_preview = false;
         config.force_version = 2612001;
+        config.autostart = true;
         let text = config.render();
         assert!(text.starts_with("[General]\n"), "{text}");
         let back = Config::parse(&text);
@@ -437,6 +491,17 @@ mod tests {
         assert!(Config::parse("web_service=false\nopen_web_service=true\n").open_web_service);
         assert!(Config::parse("").web_service, "缺键时按原版默认开启");
         assert!(Config::default().render().contains("web_service=true\n"));
+    }
+
+    /// 自启开关沿用原版键名 `auto_start`、默认关：Qt 版同一个键名，两份程序各写自己的目录，
+    /// 读错键名等于把用户勾掉的「开机启动」又悄悄打开。
+    #[test]
+    fn autostart_is_off_by_default_and_keeps_the_qt_ini_name() {
+        assert!(!Config::default().autostart);
+        assert!(!Config::parse("").autostart);
+        assert!(Config::parse("auto_start=true\n").autostart);
+        assert!(!Config::parse("auto_start=0\n").autostart);
+        assert!(Config::default().render().contains("auto_start=false\n"));
     }
 
     #[test]

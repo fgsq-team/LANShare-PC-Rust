@@ -16,8 +16,13 @@ impl ChatApp {
         }
         self.theme_pref = ThemePref::from_theme(&config.theme);
         self.engine.set_config(config.clone());
+        // 搜索模式换了就当场重排两条发现通道（同安卓：确认即生效，不必重启服务）。
+        // 值没变时它是空操作，反复点保存不会把套接字拆了重来。
+        self.engine.sync_discovery();
         // 设置保存即重注册/注销右键菜单（对齐原版 updateSetting 的调用时机）
         crate::utils::shell_menu::set_file_association(config.context_menu);
+        // 自启同样只在保存时挂载，不在启动时重放：理由见 `utils::autostart` 模块头。
+        crate::utils::autostart::set_autostart(config.autostart);
         self.local = self.engine.refresh_local();
         self.settings = config;
         self.touch();

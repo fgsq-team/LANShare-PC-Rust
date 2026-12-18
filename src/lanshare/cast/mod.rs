@@ -5,7 +5,8 @@
 //!   V5 的 Annex-B 裸帧而不是 fMP4 分片——对端是安卓 MediaCodec，喂裸帧才对口；
 //! - 注入：直接复用 [`crate::web::cast::input`]，因为 `17` 号命令的 JSON 形态
 //!   （`phase/x/y/btn`）与 V5 的 `TYPE_TOUCH` 载荷本来就是同一套；
-//! - 同意：网页那边是「令牌授权」，这边是一次会话一次弹框，**绝不在用户无感知时自动应答**。
+//! - 同意：网页那边是「令牌授权」，这边是一次会话一次弹框，只有用户在同意时勾过
+//!   「以后自动允许这台设备」（见 [`trust`]）的对端才免弹框放行，其余绝不在无感知时应答。
 //!
 //! 被看那一侧同时只允许一条会话（与安卓 `ScreenCastSender.current` 同构）：多开一份意味着
 //! 本机多一路抓屏与编码，CPU 直接翻倍，而这件事本来也不需要两个人同时看。
@@ -20,6 +21,7 @@
 pub mod audio;
 pub mod frame;
 pub mod target;
+pub mod trust;
 pub mod viewer;
 
 use std::collections::HashMap;
@@ -128,6 +130,10 @@ pub fn being_watched() -> Option<String> {
 ///
 /// 请求 JSON（`audio/name/highQuality`）读出来就丢：安卓被控端也是这么处理的——
 /// 要不要带声音由**被控端自己的采集能力**决定，不由发起端一句话定。
+///
+/// 此前同意时勾过「以后自动允许这台设备」的对端直接放行，不再打扰用户（与安卓
+/// `ScreenCastControlRequest.confirm` 开头那道 `CastAuth.isTrusted` 同一位置）；授权在设置页
+/// 可随时撤销，且带 30 天有效期，不会一次同意永久生效。
 pub fn offer(engine: &Arc<Engine>, conn: Conn, from: Device) -> std::io::Result<()> {
     let _ = conn.read_str()?;
     let busy = hub().locked().incoming.is_some();
@@ -138,21 +144,25 @@ pub fn offer(engine: &Arc<Engine>, conn: Conn, from: Device) -> std::io::Result<
     }
     let key = hub().offer_seq.fetch_add(1, Ordering::AcqRel);
     hub().locked().pending.insert(key, Pending { conn, device: from.clone() });
+    if trust::is_trusted(&from.uuid) {
+        trace_log::trace(&format!("cast 已授权设备免确认放行: {} ({}) key={key}", from.name, from.ip));
+        return resolve_key(key, true, false);
+    }
     trace_log::trace(&format!("cast 收到投屏请求: {} ({}) key={key}", from.name, from.ip));
     engine.publish(super::NetEvent::CastOffer { key, device: from.clone() });
 
     // 超时兜底：用户不点同意也不点拒绝，90 秒后自动收掉这条连接
     let timer = std::thread::spawn(move || {
         std::thread::sleep(OFFER_TIMEOUT);
-        resolve_key(key, false)
+        let _ = resolve_key(key, false, false);
     });
     let _ = timer;
     Ok(())
 }
 
-/// 用户点了「同意 / 拒绝」。
-pub fn resolve(key: u64, accept: bool) {
-    if let Err(error) = resolve_key(key, accept) {
+/// 用户点了「同意 / 拒绝」。`remember` = 同意时勾了「以后自动允许这台设备」。
+pub fn resolve(key: u64, accept: bool, remember: bool) {
+    if let Err(error) = resolve_key(key, accept, remember) {
         trace_log::trace(&format!("cast 投屏会话启动失败: {error}"));
     }
 }
@@ -161,16 +171,19 @@ pub fn resolve(key: u64, accept: bool) {
 pub fn resolve_all(accept: bool) {
     let keys: Vec<u64> = hub().locked().pending.keys().copied().collect();
     for key in keys {
-        let _ = resolve_key(key, accept);
+        let _ = resolve_key(key, accept, false);
     }
 }
 
-fn resolve_key(key: u64, accept: bool) -> std::io::Result<()> {
+fn resolve_key(key: u64, accept: bool, remember: bool) -> std::io::Result<()> {
     let taken = hub().locked().pending.remove(&key);
     let Some(Pending { conn, device }) = taken else { return Ok(()) };
     if !accept {
         refuse(conn, &device, "对方拒绝");
         return Ok(());
+    }
+    if remember {
+        trust::trust(&device.uuid, &device.name);
     }
     if let Err(error) = conn.write_i32(super::proto::FS_AGREE) {
         conn.shutdown();
@@ -375,7 +388,7 @@ pub fn stop_all() {
     }
     let pending: Vec<u64> = hub().locked().pending.keys().copied().collect();
     for key in pending {
-        let _ = resolve_key(key, false);
+        let _ = resolve_key(key, false, false);
     }
 }
 

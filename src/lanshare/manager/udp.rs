@@ -92,7 +92,7 @@ fn clamp_port(port: i32) -> u16 {
 /// 收包循环：读超时回来的 `WouldBlock` 只用于检查停止标志。
 fn receive_loop(engine: &Engine, socket: &UdpSocket) {
     let mut buf = vec![0u8; MAX_DATAGRAM];
-    while engine.is_running() {
+    while engine.is_running() && engine.udp_channel_on() {
         match socket.recv_from(&mut buf) {
             Ok((len, from)) => handle(engine, &buf[..len], from),
             Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
@@ -102,8 +102,12 @@ fn receive_loop(engine: &Engine, socket: &UdpSocket) {
     }
 }
 
+/// 心跳广播循环：每轮重新枚举网卡、向各广播地址问一次在线设备，顺带做 20 秒超时剔除。
+/// 后半句要紧——`cleanup_expired` 只在这里跑，所以「仅 mDNS」关掉 UDP 通道时，靠它下线的
+/// 那些 `can_remove == true` 条目也没人清了；切换本身会整表清空，之后 mDNS 条目自带租约到期
+/// 机制（`Daemon::expire`），不会留下挂死的行。
 fn scan_loop(engine: &Engine) {
-    while engine.is_running() {
+    while engine.is_running() && engine.udp_channel_on() {
         // 网卡可能插拔，每轮重新枚举；广播地址来自各网卡自己
         for device in engine.refresh_local() {
             if device.broadcast_ip.is_empty() {
@@ -196,6 +200,11 @@ fn send_from(engine: &Engine, from: &Device, target_ip: &str, cmd: i32, body: Op
 /// 按目标协议族挑一个可用 socket：优先用服务启动时绑好的；Linux 下 IPv6 由双栈主 socket
 /// 涵盖（`udp6()` 为空），回落到主 socket；实在没有就临时绑一个随机端口的同族 socket。
 fn pick_socket(engine: &Engine, v6: bool) -> std::io::Result<Arc<UdpSocket>> {
+    // 「仅 mDNS」是把 UDP 整条停用（含局域网消息），临时 socket 那个兜底不能绕过去：
+    // 从随机源端口发出去，对端按 `ip:port` 认设备，回包也就接不上了。
+    if !engine.udp_channel_on() {
+        return Err(std::io::Error::other("UDP 通道已关闭（设备搜索模式为仅 mDNS）"));
+    }
     if v6 {
         if let Some(socket) = engine.udp6().or_else(|| engine.udp()) {
             return Ok(socket);
@@ -307,6 +316,24 @@ mod tests {
         let mut packet = Packet::new(UDP_GET_DEVICES, 0);
         write_device_fields(&mut packet, 5856, "", "n", 1, "u-5", DATA_VERSION, 0, 0);
         assert!(decode(&packet.udp()).is_none(), "空 IP 的包没有意义");
+    }
+
+    /// 「仅 mDNS」是把 UDP 整条停用（含局域网消息），临时 socket 那个兜底也不能绕过去：
+    /// 从随机源端口发出去的包，对端按 `ip:port` 认设备，回包就接不上了。
+    #[test]
+    fn mdns_only_mode_leaves_the_udp_channel_shut() {
+        let mut config = Config::default();
+        config.save_path = std::env::temp_dir().join(format!("lanshare-udp-off-{}", std::process::id())).to_string_lossy().into_owned();
+        config.unique_uuid = "uuid-udp".to_string();
+        config.allow_same_host_test = true;
+        config.discovery_mode = super::super::config::DISCOVERY_MDNS;
+        let shut = Arc::new(Engine::for_test(config));
+        assert!(!shut.udp_channel_on() && shut.mdns_channel_on());
+        shut.refresh_local();
+        let error = send_message(&shut, &phone(), "00", UDP_MESSAGE).expect_err("通道关着就不该发得出包");
+        assert!(error.to_string().contains("UDP 通道已关闭"), "{error}");
+        // 默认混合模式不受影响：开关是开的（真发包留给真机对拍，测试里不往局域网丢包）
+        assert!(engine().udp_channel_on());
     }
 
     #[test]

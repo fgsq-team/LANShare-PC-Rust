@@ -161,7 +161,30 @@ impl Pump {
             }
             Msg::Resolve { key, accept } => self.state.borrow_mut().resolve(key, accept),
             Msg::ResolveWebGrant { token, accept } => self.state.borrow_mut().resolve_grant(&token, accept),
-            Msg::ResolveCast { key, accept } => self.state.borrow_mut().resolve_cast(key, accept),
+            Msg::ResolveCast { key, accept, remember } => {
+                self.state.borrow_mut().resolve_cast(key, accept, remember);
+                ui.cast_trust.set(false);
+                // 刚勾着同意的那一台要立刻出现在设置页那份名单里，不然开着设置页看是旧的
+                if accept && remember {
+                    ui.sync_trust();
+                }
+            }
+            Msg::OpenTrust => {
+                ui.sync_trust();
+                ui.trust_open.set(true);
+            }
+            Msg::CloseTrust => ui.trust_open.set(false),
+            // 授权表不在 `Config` 里，撤销与清空都是点一下就落盘，不等设置页那个「保存」。
+            Msg::RevokeTrust(uuid) => {
+                crate::lanshare::cast::trust::revoke(&uuid);
+                ui.sync_trust();
+                ctx.toast_ok("已撤销这台设备的免确认授权");
+            }
+            Msg::ClearTrust => {
+                crate::lanshare::cast::trust::clear();
+                ui.sync_trust();
+                ctx.toast_ok("已清空全部投屏授权");
+            }
             Msg::CastDevice(id) => {
                 if let Some(error) = self.state.borrow_mut().dial_cast(id) {
                     ctx.toast_err(error);

@@ -9,9 +9,8 @@ use crate::app::Msg;
 use crate::assets;
 use crate::theme;
 use crate::theme::Skin;
-use super::state::{PickRow, PickThumb, Ui};
-use super::caption;
-use super::device_avatar;
+use super::state::{PickRow, PickThumb, TrustRow, Ui};
+use super::{caption, device_avatar, paragraph};
 
 /// 选择器里预览缩略图的边长。
 ///
@@ -74,8 +73,12 @@ fn press(label: &str, accept: bool, primary: bool, key: Signal<u64>, tx: &Sender
 ///
 /// 与文件接收框同样只给两个出口，按 ESC 不算答复——请求还挂在 `cast` 那边，
 /// 下一次同步会重新摆回来，90 秒没人点才由引擎自动拒绝。
+///
+/// 勾选行照安卓 `ScreenCastControlRequestActivity`：只有对端给了稳定标识（uuid 非空）才画，
+/// 拿不到身份就宁可下次再问一遍；默认不勾，勾选与「同意」同时生效才写白名单。
 pub fn cast_offer(ui: &Ui, tx: &Sender<Msg>) -> Element {
     let key = ui.cast_key;
+    let remember = ui.cast_trust;
     Element::dialog(
         ui.cast_open,
         Element::col()
@@ -97,26 +100,34 @@ pub fn cast_offer(ui: &Ui, tx: &Sender<Msg>) -> Element {
                     .max_height(200)
                     .child(Element::label(ui.cast_body).font_size(theme::FONT_META).fg_role(Role::TextSubtle).line_height(1.6)),
             )
+            .child(Element::checkbox("以后自动允许这台设备", remember).width_match().visible_signal(ui.cast_can_trust))
+            .child(
+                paragraph("勾上后 30 天内这台设备再请求就不再询问；随时可在「设置 → 安全 → 已允许的投屏设备」里撤销。")
+                    .width_match()
+                    .visible_signal(ui.cast_can_trust),
+            )
             .child(
                 Element::row()
                     .width_match()
                     .spacing(8)
                     .child(Element::flex_spacer())
-                    .child(cast_press("拒绝", false, false, key, tx))
-                    .child(cast_press("同意", true, true, key, tx)),
+                    .child(cast_press("拒绝", false, false, key, remember, tx))
+                    .child(cast_press("同意投屏并控制", true, true, key, remember, tx)),
             ),
     )
 }
 
 /// 投屏框的「同意 / 拒绝」：带回的是 `cast` 的请求号，与文件接收的 `key` 两码事。
-fn cast_press(label: &str, accept: bool, primary: bool, key: Signal<u64>, tx: &Sender<Msg>) -> Element {
+/// 勾选与 `key` 同理都在点击时现取（节点只建一次），拒绝那一路由 `panels::resolve_cast`
+/// 把 `remember` 丢掉。
+fn cast_press(label: &str, accept: bool, primary: bool, key: Signal<u64>, remember: Signal<bool>, tx: &Sender<Msg>) -> Element {
     let sender = tx.clone();
     let mut button = Element::button(label.to_owned()).height(38);
     if !primary {
         button = button.intent(Intent::Neutral);
     }
     button.on_click(move |_| {
-        let _ = sender.send(Msg::ResolveCast { key: key.get(), accept });
+        let _ = sender.send(Msg::ResolveCast { key: key.get(), accept, remember: remember.get() });
     })
 }
 
@@ -628,44 +639,179 @@ fn delete_file_footer(tx: &Sender<Msg>) -> Element {
         )
 }
 
-/// 对话框正文：按组分节，整段可滚动。
-fn settings_body(ui: &Ui, tx: &Sender<Msg>) -> Element {
-    Element::scroll()
+/// 设置页 → 安全 → 「已允许的投屏设备」：同意投屏时勾过「以后自动允许这台设备」的对端。
+///
+/// 与安卓 `SettingActivity.showCastTrustDialog` 同一件事，只是那边是一列可点的对话框、
+/// 这边每行右侧给一颗「解除」——PC 上点一下行不等于要撤销，按钮才说得清。
+/// 撤销与清空都是即点即落盘，不走设置页的「保存」（这份名单不在 `Config` 里）。
+pub fn trust_list(ui: &Ui, tx: &Sender<Msg>) -> Element {
+    let close_tx = tx.clone();
+    let sender = tx.clone();
+    let none = ui.trust_rows.map(|rows| rows.is_empty());
+    Element::dialog_panel(
+        ui.trust_open,
+        "已允许的投屏设备",
+        460,
+        move |_| {
+            let _ = close_tx.send(Msg::CloseTrust);
+        },
+        Element::col()
+            .width_match()
+            .spacing(10)
+            .child(paragraph("这些设备再请求投屏与控制时不再弹确认，30 天后自动失效。"))
+            .child(caption("暂无已允许的设备").width_match().visible_signal(none))
+            // 行键就是设备码，撤销要带回的也是它。`list_signal` 自带 `fill`，定个上限免得长名单把面板顶出窗。
+            .child(
+                Element::list_signal(ui.trust_rows, |row| row.uuid.clone(), move |row| trust_row(row, &sender))
+                    .width_match()
+                    .max_height(300),
+            ),
+        trust_footer(tx),
+    )
+}
+
+fn trust_row(row: TrustRow, tx: &Sender<Msg>) -> Element {
+    // 目标在建行时就算好：面板节点只建一次，而名单会随撤销缩短。
+    let uuid = row.uuid;
+    let sender = tx.clone();
+    Element::row()
         .width_match()
-        // 给右侧滑动条让出位置，否则正文输入框的右边框会被它盖住
-        .padding_edges(Insets::new(0, 0, 12, 0))
-        .max_height(460)
+        .padding_edges(Insets::new(8, 6, 8, 6))
+        .spacing(10)
+        .cross(Align::Center)
+        .corner(theme::RADIUS_CARD)
+        .border_role(Role::Border, 1)
         .child(
             Element::col()
-                .width_match()
-                .spacing(8)
-                .children([
-                    section("常规"),
+                .weight(1.0)
+                .spacing(2)
+                .child(
+                    Element::label(row.name)
+                        .font_size(theme::FONT_BODY)
+                        .font_weight(600)
+                        .fg_role(Role::Text)
+                        .max_lines(1)
+                        .truncate(Truncate::End),
+                )
+                .child(caption(row.subtitle)),
+        )
+        .child(
+            Element::button("解除")
+                .height(32)
+                .intent(Intent::Danger)
+                .on_click(move |_| {
+                    let _ = sender.send(Msg::RevokeTrust(uuid.clone()));
+                }),
+        )
+}
+
+fn trust_footer(tx: &Sender<Msg>) -> Element {
+    let clear = tx.clone();
+    let close = tx.clone();
+    Element::row()
+        .width_match()
+        .spacing(8)
+        .child(
+            Element::button("清空全部授权")
+                .height(38)
+                .intent(Intent::Danger)
+                .on_click(move |_| {
+                    let _ = clear.send(Msg::ClearTrust);
+                }),
+        )
+        .child(Element::flex_spacer())
+        .child(
+            Element::button("关闭")
+                .height(38)
+                .on_click(move |_| {
+                    let _ = close.send(Msg::CloseTrust);
+                }),
+        )
+}
+
+/// 对话框正文：按 tab 分类，一个 tab 一屏。
+///
+/// 原版 `Setting.ui` 用的就是 `QTabWidget`（基本设置 / 功能设置），这版此前把它压成了
+/// 一节一节的长滚列表，找个开关全靠翻。分组名与安卓设置首页同序（通用 / 网络与传输 /
+/// 外观 / 安全），两端对得上；那条长说明也拆到各自 tab 里，不再一句讲完四种开关。
+///
+/// 高度定死而不是沿用 `max_height`：切 tab 时面板不跳大小，且 `tabs_frame` 里标签条与
+/// 内容区靠 `weight` 瓜分主轴，得先有一个确定高度。这个数是拿主窗最小高 620
+/// （`app::run` 的 `min_size`）反推的：扣掉标题行、上下留白与底栏后仍留得住。
+fn settings_body(ui: &Ui, tx: &Sender<Msg>) -> Element {
+    Element::tabs(
+        ui.settings_tab,
+        vec![
+            (
+                "通用",
+                settings_page(vec![
                     save_path_row(ui, tx),
                     field_text("设备名", ui.f_client_name, "局域网上显示的名字", false),
                     Element::checkbox("关闭主窗口时收进系统托盘（后台运行）", ui.f_hide_on_close).width_match(),
+                    Element::checkbox("开机时自动启动（当前用户登录后）", ui.f_autostart).width_match(),
+                    Element::checkbox("在资源管理器右键菜单加「通过LANShare发送」", ui.f_context_menu).width_match(),
+                    Element::checkbox("保存聊天记录", ui.f_save_message).width_match(),
+                    caption("收进系统托盘要重启程序才生效：托盘图标与关窗行为在启动时就定下了。开机自启挂在当前用户的启动项里，换安装位置后重新保存一次才会跟到新路径。")
+                        .width_match(),
+                ]),
+            ),
+            (
+                "网络与传输",
+                settings_page(vec![
                     section("网络"),
                     field_text("TCP 端口", ui.f_tcp, "5856", true),
                     field_text("UDP 端口", ui.f_udp, "4573", true),
+                    // 三档顺序与取值和安卓设置里那个单选对话框一一对应（0/1/2）。
+                    // 标签单独占一行：三段文字照安卓 strings.xml 原文，最长那段十几个字，
+                    // 和左侧标签列同排时 `Element::field` 的剩余宽度装不下，右缘会被裁掉。
+                    // 分段控件是等分已分到宽度的，吃满整幅才刚好。
+                    Element::col()
+                        .width_match()
+                        .spacing(6)
+                        .child(Element::label("设备搜索模式".to_owned()))
+                        .child(Element::segmented(vec!["仅 UDP 广播", "仅 mDNS", "混合（UDP + mDNS）"], ui.f_discovery_mode).width_match()),
+                    caption("UDP 兼容性最好且承载局域网消息；仅 mDNS 上下线更及时但会停用 UDP 消息；混合两者兼顾（推荐）。").width_match(),
                     Element::checkbox("开启网页服务（浏览器局域网直接访问本机文件）", ui.f_web_service).width_match(),
                     Element::checkbox("免授权开放网页服务（不再弹确认框）", ui.f_open_web_service).width_match(),
-                    caption("改端口要重启程序才生效；网页服务复用 TCP 端口，勾上立刻生效；消息密钥换了要和对方一致，否则读不出正文。").width_match(),
+                    caption("改端口要重启程序才生效；网页服务复用 TCP 端口，勾上立刻生效；搜索模式切完立刻重排两条通道并清空在线列表，由新通道重新发现。")
+                        .width_match(),
                     section("传输"),
                     Element::checkbox("给文件数据块逐字节混淆", ui.f_enc_data).width_match(),
                     Element::checkbox("收到文件时不再询问，直接接收", ui.f_accept_recv).width_match(),
-                    Element::checkbox("保存聊天记录", ui.f_save_message).width_match(),
                     Element::checkbox("允许与本机重复测试（不跳过自己发的包）", ui.f_same_host).width_match(),
-                    Element::checkbox("使用内置预览器打开图片", ui.f_internal_preview).width_match(),
-                    Element::checkbox("在资源管理器右键菜单加「通过LANShare发送」", ui.f_context_menu).width_match(),
-                    section("外观"),
+                ]),
+            ),
+            (
+                "外观",
+                settings_page(vec![
                     field_text("字体", ui.f_font_family, "留空用内置字体", false),
                     field_text("字号", ui.f_font_size, "9", true),
                     // 四档与 `ThemePref::index` 一一对应：祖母绿是显式选的配色，不进「跟随系统」。
                     Element::field("主题", Element::segmented(vec!["跟随系统", "浅色", "深色", "祖母绿"], ui.f_theme)),
-                    section("安全"),
-                    field_text("消息密钥", ui.f_message_key, "用于消息文本的 AES 密钥", false),
+                    Element::checkbox("使用内置预览器打开图片", ui.f_internal_preview).width_match(),
                 ]),
-        )
+            ),
+            (
+                "安全",
+                settings_page(vec![
+                    field_text("消息密钥", ui.f_message_key, "用于消息文本的 AES 密钥", false),
+                    caption("消息密钥换了要和对方一致，否则读不出正文。").width_match(),
+                    trust_entry(ui, tx),
+                    caption("同意投屏时勾选「以后自动允许这台设备」的对端记在这里，30 天后自动失效；撤销立即生效，不必点保存。").width_match(),
+                ]),
+            ),
+        ],
+    )
+    .height(424)
+}
+
+/// 设置里的一页：整页可滚，右侧让出 12px 给滑动条，否则正文输入框的右边框会被它盖住。
+/// 页高由外层 tab 区定死，所以这里不再设 `max_height`。
+fn settings_page(rows: Vec<Element>) -> Element {
+    Element::scroll()
+        .width_match()
+        .padding_edges(Insets::new(0, 0, 12, 0))
+        .child(Element::col().width_match().spacing(8).children(rows))
 }
 
 /// 底栏：保存与取消。
@@ -713,6 +859,28 @@ fn field_text(label: &str, text: Signal<String>, placeholder: &str, numeric: boo
         input = input.numeric();
     }
     Element::field(label.to_owned(), input)
+}
+
+/// 设置里「已允许的投屏设备」那一行：计数 + 「管理…」。名单不进 `Config`（见
+/// [`crate::lanshare::cast::trust`] 的注释），所以这行不参与「保存」，点开就是当前磁盘上的那份。
+fn trust_entry(ui: &Ui, tx: &Sender<Msg>) -> Element {
+    let sender = tx.clone();
+    Element::field(
+        "已允许的投屏设备",
+        Element::row()
+            .weight(1.0)
+            .spacing(8)
+            .cross(Align::Center)
+            .child(Element::label(ui.trust_label).weight(1.0).font_size(theme::FONT_META).fg_role(Role::TextMuted))
+            .child(
+                Element::button("管理…")
+                    .height(32)
+                    .intent(Intent::Neutral)
+                    .on_click(move |_| {
+                        let _ = sender.send(Msg::OpenTrust);
+                    }),
+            ),
+    )
 }
 
 /// 保存目录一行：输入框 + 原生文件夹选择按钮。

@@ -76,7 +76,15 @@ pub enum Msg {
     /// 对话框节点又是早就建好的，按下标回去会答错人。
     ResolveWebGrant { token: String, accept: bool },
     /// 接受 / 拒绝对方的 V5 直连投屏请求（按 `cast` 发的请求号回去）。
-    ResolveCast { key: u64, accept: bool },
+    /// `remember` = 同意时勾了「以后自动允许这台设备」，只在 `accept` 为真时有意义。
+    ResolveCast { key: u64, accept: bool, remember: bool },
+    /// 打开「已允许的投屏设备」管理框（设置页 → 安全）。
+    OpenTrust,
+    CloseTrust,
+    /// 撤销一台的免确认授权（按 uuid）。
+    RevokeTrust(String),
+    /// 清空全部免确认授权。
+    ClearTrust,
     /// 打开「网页二维码」对话框。
     OpenQr,
     CloseQr,

@@ -3,6 +3,7 @@
 
 pub mod device;
 pub mod legacy;
+pub mod mdns;
 pub mod nets;
 pub mod tcp;
 pub mod udp;

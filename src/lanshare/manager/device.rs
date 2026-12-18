@@ -183,6 +183,11 @@ impl DeviceTable {
     }
 
     /// 加入或覆盖设备；扫码设备（`can_remove == false`）的标记具有粘性。返回是否真的变化。
+    ///
+    /// 键是 `ip:port`，但**同一台设备只留一条**：uuid 非空时先把别的键上同 uuid 的那条摘掉再落新键。
+    /// 照安卓 `DeviceManager.addDevice` 来的，注释原话是「换 IP / 多网卡 / 被多个发现渠道同时看到时
+    /// 只保留一条，避免在线列表里出现"同一台手机好几条"的幽灵条目」——现在 UDP 报 IPv4、mDNS 可能
+    /// 报 IPv6，不去重就会立刻撞上。uuid 为空的设备（网页端那类）仍按 `ip:port` 各算一条。
     pub fn add(&mut self, device: Device) -> bool {
         let key = device.key();
         let mut store = device;
@@ -190,16 +195,46 @@ impl DeviceTable {
             if !existing.can_remove {
                 store.can_remove = false;
             }
+            Self::carries_battery(&mut store, existing);
             if existing == &store {
                 return false;
+            }
+        }
+        if !store.uuid.is_empty() {
+            let stale = self.devices.iter().find(|(other, old)| old.uuid == store.uuid && **other != key).map(|(other, _)| other.clone());
+            if let Some(old) = stale {
+                // 顶掉别键那条时也一样：被摘掉的行可能带着这条没有的电量，不接过来就是白丢
+                if let Some(gone) = self.devices.remove(&old) {
+                    Self::carries_battery(&mut store, &gone);
+                }
             }
         }
         self.devices.insert(key, store);
         true
     }
 
+    /// mDNS 的 TXT 只有 `uuid`/`name`/`ver`/`mode` 四键，压根不带电量（`mdns` 的 `build_device`
+    /// 留的是 `Device` 默认值 -1），电量只由 UDP 心跳承载。混档下两条通道喂同一张表，整条覆盖
+    /// 会让侧栏在「88%」和「电源」之间来回闪，所以新记录报不出电量时沿用旧值。
+    /// 旧值本身也是 -1 时不碰：真没数据就该显示没数据。
+    fn carries_battery(store: &mut Device, old: &Device) {
+        if store.battery < 0 && old.battery >= 0 {
+            store.battery = old.battery;
+            store.charge = old.charge;
+        }
+    }
+
     pub fn remove(&mut self, device: &Device) -> bool {
         self.devices.remove(&device.key()).is_some()
+    }
+
+    /// 清空整张在线表。切搜索模式时用：换档之后由新通道重新发现，旧通道攒下的条目
+    /// （尤其 mDNS 那批 `can_remove == false` 的）留着就成了永远下不了线的僵尸行。
+    /// 照安卓 `DeviceManager.clearOnLineDevices`，扫码添加的设备也一样清。
+    pub fn clear(&mut self) -> bool {
+        let had = !self.devices.is_empty();
+        self.devices.clear();
+        had
     }
 
     pub fn get(&self, ip: &str, port: i32) -> Option<&Device> {
@@ -316,6 +351,60 @@ mod tests {
         assert!(table.add(heartbeat));
         assert!(!table.get("10.0.0.5", 5856).expect("在表里").can_remove);
         assert_eq!(table.len(), 1);
+    }
+
+    /// 同一台手机被 UDP（IPv4）和 mDNS（IPv6）同时看到时只留一条，照安卓 `addDevice` 的 uuid 去重。
+    #[test]
+    fn same_uuid_under_another_address_replaces_the_old_row() {
+        let mut table = DeviceTable::new();
+        table.add(Device { ip: "10.0.0.5".into(), port: 5856, uuid: "ffee".into(), battery: 88, ..Default::default() });
+        table.add(Device { ip: "10.0.0.6".into(), port: 5856, uuid: "9999".into(), ..Default::default() });
+        assert_eq!(table.len(), 2, "uuid 不同就是两台");
+        // mDNS 后到，带来的是连不上的链路本地地址，但 uuid 一致 → 覆盖掉 UDP 那条
+        table.add(Device { ip: "fe80::1".into(), port: 5856, uuid: "ffee".into(), ..Default::default() });
+        assert_eq!(table.len(), 2, "同一台设备不该多出一行");
+        assert!(table.get("10.0.0.5", 5856).is_none(), "旧键必须摘掉，否则界面里出现幽灵条目");
+        // 网页端这类没有 uuid 的设备仍按 ip:port 各算一条
+        table.add(Device { ip: "10.0.0.7".into(), port: 5856, ..Default::default() });
+        table.add(Device { ip: "10.0.0.8".into(), port: 5856, ..Default::default() });
+        assert_eq!(table.len(), 4);
+    }
+
+    /// 混档下 mDNS 那条应答不能把 UDP 刚报的电量冲掉——侧栏「一下 88% 一下电源」就是这么来的。
+    #[test]
+    fn mdns_row_without_battery_keeps_the_udp_one() {
+        let mut table = DeviceTable::new();
+        table.add(Device { ip: "10.0.0.5".into(), port: 5856, uuid: "ffee".into(), battery: 88, charge: 1, ..Default::default() });
+        // mDNS 解析出的同一台：四键之外全是默认值，电量 -1
+        table.add(Device { ip: "10.0.0.5".into(), port: 5856, uuid: "ffee".into(), can_remove: false, ..Default::default() });
+        let kept = table.get("10.0.0.5", 5856).expect("还在表里");
+        assert_eq!(kept.battery, 88, "mDNS 不带电量，不该把 88% 冲成未知");
+        assert_eq!(kept.charge, 1, "充电状态和电量是一起解出来的，要一起留");
+        assert!(!kept.can_remove, "mDNS 自己负责这台的下线，标记不能被 UDP 那条顶回来");
+    }
+
+    /// UDP 报 IPv4、mDNS 报 IPv6 时走的是 uuid 去重那条路，被摘掉那行的电量同样要接上。
+    #[test]
+    fn battery_survives_the_uuid_dedup() {
+        let mut table = DeviceTable::new();
+        table.add(Device { ip: "10.0.0.5".into(), port: 5856, uuid: "ffee".into(), battery: 42, ..Default::default() });
+        table.add(Device { ip: "fe80::1".into(), port: 5856, uuid: "ffee".into(), ..Default::default() });
+        let kept = table.get("fe80::1", 5856).expect("只留新键那条");
+        assert_eq!(kept.battery, 42);
+        assert!(table.get("10.0.0.5", 5856).is_none(), "旧键还是要摘干净，否则幽灵行照旧");
+    }
+
+    /// 切搜索模式靠整表清空重来，所以 `clear` 必须连扫码来的、`can_remove == false`
+    /// 的永久条目一起摘掉（照安卓 `clearOnLineDevices`），并且空表时不报变化。
+    #[test]
+    fn clear_removes_pinned_entries_too_and_reports_whether_anything_was_there() {
+        let mut table = DeviceTable::new();
+        assert!(!table.clear(), "空表不该报变化，免得白推一次设备列表");
+        table.add(Device { ip: "10.0.0.5".into(), port: 5856, can_remove: false, ..Default::default() });
+        table.add(Device { ip: "10.0.0.6".into(), port: 5856, ..Default::default() });
+        assert!(table.clear());
+        assert!(table.is_empty());
+        assert!(!table.clear());
     }
 
     #[test]
