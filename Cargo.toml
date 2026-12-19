@@ -125,9 +125,8 @@ xcap = { version = "0.9", features = ["wgc"] }
 xcap = "0.9"
 nokhwa = { version = "0.10", features = ["input-avfoundation"] }
 
-# 把 LANShare 图标嵌进 exe（资源管理器/快捷方式显示），仅 Windows 构建期需要。
-[target.'cfg(windows)'.build-dependencies]
-winresource = "0.1"
+# exe 的图标与版本信息由 build.rs 直接调 Windows SDK 的 rc.exe 生成，不引构建期依赖：
+# 那个 crate 靠环境变量猜 rc.exe 的位置，猜歪了只是少个图标，构建照样绿。
 
 # 缩略图链路的纯 Rust 热点（JPEG/PNG/deflate 解码、Lanczos3 缩放）在未优化的 debug 下慢一个
 # 数量级，单独给这几个 crate 开 -O3，`cargo run` 的解码体感接近 release，编译代价可控。
