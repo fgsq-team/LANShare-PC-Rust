@@ -7,10 +7,10 @@
 //! 相机：直接 V4L2 + gst，见 `camera` 开头的说明。
 
 mod camera;
-mod gst;
-mod monitor;
+pub(crate) mod gst;
+pub(crate) mod monitor;
 mod screen;
-mod screencast;
+pub(crate) mod screencast;
 
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;

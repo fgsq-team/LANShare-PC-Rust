@@ -16,7 +16,7 @@ use crate::web::cast::pipeline::{Captured, Mailbox, Pixels};
 ///
 /// videoscale 直接给出编码尺寸（add-borders=true，宽高比不符时补黑边不拉伸），
 /// queue 限 2 帧 + leaky=downstream 防止积压，videorate 稳住帧率。
-pub(super) fn spawn_screen(node: u32, width: u32, height: u32, fps: u32) -> Result<Child, String> {
+pub(crate) fn spawn_screen(node: u32, width: u32, height: u32, fps: u32) -> Result<Child, String> {
     let caps = format!("video/x-raw,format=BGRA,width={width},height={height},framerate={fps}/1");
     Command::new("gst-launch-1.0")
         .arg("-q")
@@ -95,7 +95,7 @@ pub(super) fn spawn_camera(
 /// `closing` 是我们自己关管道时的标记：那时 EOF 属正常收工，不报错也不置标志。
 /// `failed` 有值时（相机路径）把「采集中断」记在它上面，而不是会话的 `stop`——
 /// 这样启动失败换下一级/下一台设备时，不会把整个会话提前按停。
-pub(super) fn read_frames(
+pub(crate) fn read_frames(
     mut stdout: impl Read,
     mail: &Mailbox,
     stop: &Arc<AtomicBool>,

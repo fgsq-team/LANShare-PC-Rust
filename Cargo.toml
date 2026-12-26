@@ -117,6 +117,14 @@ v4l = "0.14"
 zbus = { version = "5", features = ["blocking-api"] }
 # mutter ScreenCast 不可用时的 X11 兜底抓屏。
 xcap = { version = "0.9", features = ["wgc"] }
+# X11 下的远程键鼠注入（网页投屏「控制」）。x11rb 本体已由 windui 间接带入，
+# 这里显式声明并打开 xtest——Cargo 的 feature 是并集，windui 只开了 xfixes。
+# 纯 Rust 协议实现，不需要 libxtst-dev。
+x11rb = { version = "0.13", features = ["xtest"] }
+# mDNS 共享绑定 5353：std 的 UdpSocket::bind 不设 SO_REUSEADDR/SO_REUSEPORT，而 Linux 桌面上
+# avahi-daemon / systemd-resolved 常占着该端口，必须自己设复用选项才能共存。已在 lockfile 里，
+# 不引入新的传递依赖。
+socket2 = { version = "0.6", features = ["all"] }
 
 # macOS：屏幕走 ScreenCaptureKit（xcap 的 VideoRecorder，常驻会话，帧由回调送出来），
 # 相机走 AVFoundation（nokhwa 的 input-avfoundation）。两者都要系统授权：

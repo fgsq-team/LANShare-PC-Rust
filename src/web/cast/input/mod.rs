@@ -8,24 +8,31 @@
 //!
 //! 落到服务端的区别只有滚轮单位和 17 号的 `via` 字段：22 号是「滚了零点几屏」（触屏折算），
 //! 23 号是「滚轮像素」（原生），两者符号约定一致（正 = 向上/向右）。`btn` 则是同一套键位号：
-//! 0 左、1 中、2 右、3 后退、4 前进。带 `via:"touch"` 的 17 号先试 `InjectTouchInput` 注入真
-//! 接触点（手机端选了「触摸映射」）；本机没有触摸硬件时系统连 `InitializeTouchInjection` 都不让
-//! 过，就退回鼠标事件，同时让抓帧侧不把箭头合成进投屏画面（见 `touch_mapped`）——手机看到的是
-//! 「点哪动哪、没有箭头」，本机物理屏幕上仍有箭头。不带的按原生鼠标事件处理，箭头照常画。
+//! 0 左、1 中、2 右、3 后退、4 前进。带 `via:"touch"` 的 17 号先试真触摸注入（手机端选了
+//! 「触摸映射」）：Windows 走 `InjectTouchInput`，Linux 走 mutter RemoteDesktop 的虚拟触摸屏
+//! （`lin/touch.rs`）。本机注入不了（没有触摸栈 / 不是 GNOME Wayland）就退回鼠标事件，同时让
+//! 抓帧侧不把箭头合成进投屏画面（见 `touch_mapped`）——手机看到的是「点哪动哪、没有箭头」，
+//! 本机物理屏幕上仍有箭头。不带的按原生鼠标事件处理，箭头照常画。
 //!
 //! 注入只在网页显式开了「控制」之后才发生（见 `manager` 的 `control` 状态），
 //! 关掉控制或连接断开时会把还按着的键鼠抬起来，不给本机留一个卡住的鼠标。
+//!
+//! 平台实现：`win.rs`（SendInput + 触摸）、`lin.rs`（X11 XTest 鼠标键盘，外加
+//! `lin/touch.rs` 的 mutter RemoteDesktop 真触摸）。macOS 还没有注入实现，
+//! `model()` 返回 `None`，网页端据此不显示「控制」。
 
 #[cfg(windows)]
 mod win;
+#[cfg(target_os = "linux")]
+mod lin;
 
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use crate::utils::trace_log;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use super::manager::{
     CMD_SCREEN_KEY, CMD_SCREEN_KEY_EVENT, CMD_SCREEN_SCROLL, CMD_SCREEN_TEXT, CMD_SCREEN_TOUCH,
     CMD_SCREEN_WHEEL,
@@ -42,32 +49,39 @@ pub fn touch_mapped() -> bool {
 }
 
 /// 本机的指针输入模型；`None` = 这台机器还没有注入实现，网页端不该显示「控制」。
+/// Windows 和 X11 会话都是原生光标（`cursor`）；没有 X11/XTest 的纯 Wayland 会话返回
+/// `None`——XTest 注入不透传给 Wayland 原生客户端，那种机器得走 portal，补上之前
+/// 不能让网页以为控制已经拿到。
 pub fn model() -> Option<&'static str> {
     #[cfg(windows)]
     {
         Some("cursor")
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        lin::available().then_some("cursor")
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         None
     }
 }
 
-/// 单条文本注入的上限：粘贴一整篇文档不该变成几千次 `SendInput`。
-#[cfg(windows)]
+/// 单条文本注入的上限：粘贴一整篇文档不该变成几千次假按键。
+#[cfg(any(windows, target_os = "linux"))]
 const MAX_TEXT_LEN: usize = 2000;
 
 /// 处理一条已授权「控制」之后的输入命令。调用方负责 `control` 开关与通道归属。
 pub fn on_command(cmd: i64, value: &Value) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     dispatch(cmd, value);
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (cmd, value);
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn dispatch(cmd: i64, value: &Value) {
     match cmd {
         CMD_SCREEN_TOUCH => {
@@ -76,32 +90,61 @@ fn dispatch(cmd: i64, value: &Value) {
             let Some(phase) = value.get("phase").and_then(Value::as_str) else { return };
             let x = unit(value, "x");
             let y = unit(value, "y");
-            // 0 左 1 中 2 右 3 后退 4 前进：五个键位都能原样落到 Windows，
+            // 0 左 1 中 2 右 3 后退 4 前进：五个键位都能原样落到 PC，
             // 越界的键位号按左键处理，不给本机乱点
             let button = value.get("btn").and_then(Value::as_i64).unwrap_or(0).clamp(0, 4) as u8;
-            // 手机端的「触摸映射」在帧里标 `via:"touch"`：这条轨迹要变成真触摸点而不是鼠标，
-            // 否则系统光标会跟着手指跑，被控端看着就是在用鼠标。网页光标组件不带这个字段。
+            // 手机端的「触摸映射」在帧里标 `via:"touch"`：Windows 走 InjectTouchInput，
+            // Linux 走 mutter RemoteDesktop 的虚拟触摸屏（见 `lin/touch.rs`），
+            // 本机建不起那条会话时退回鼠标事件。
             let via = value.get("via").and_then(Value::as_str).unwrap_or("");
             let touch = via == "touch";
             TOUCH_MAPPED.store(touch, Ordering::Relaxed);
-            let id = value.get("id").and_then(Value::as_i64).unwrap_or(0).max(0) as u32;
             // 按下/抬起/取消是低频事件，记下来就能对着日志确认网页发的键位对不对；
             // move 有 60Hz，不记。`pt` 用来分辨滚轮到底是被派发成滚轮还是被浏览器编成拖拽。
             if phase != "move" && trace_log::is_enabled() {
                 let pt = value.get("pt").and_then(Value::as_str).unwrap_or("-");
+                #[cfg(windows)]
                 let tag = if touch { "触摸" } else { "指针" };
-                trace_log::trace(&format!("input {tag} {phase} id={id} btn={button} pt={pt} x={x:.3} y={y:.3}"));
+                #[cfg(target_os = "linux")]
+                let tag = if touch { "触摸(mutter)" } else { "指针(X11)" };
+                trace_log::trace(&format!(
+                    "input {tag} {phase} id={} btn={button} pt={pt} x={x:.3} y={y:.3}",
+                    value.get("id").and_then(Value::as_i64).unwrap_or(0).max(0)
+                ));
             }
-            // 注入成功就到此为止；本机不支持或这一帧被系统拒了，就接着走鼠标通路，功能不断
-            if touch && win::touch_supported() && win::touch(phase, id, x, y) {
-                return;
+            #[cfg(windows)]
+            {
+                let id = value.get("id").and_then(Value::as_i64).unwrap_or(0).max(0) as u32;
+                // 注入成功就到此为止；本机不支持或这一帧被系统拒了，就接着走鼠标通路，功能不断
+                if touch && win::touch_supported() && win::touch(phase, id, x, y) {
+                    return;
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let id = value.get("id").and_then(Value::as_i64).unwrap_or(0).max(0) as u32;
+                // 同上：mutter 触摸注入成功就到此为止，否则这一帧退回 XTest 鼠标事件
+                if touch && lin::touch(phase, id, x, y) {
+                    return;
+                }
             }
             match phase {
+                #[cfg(windows)]
                 "begin" => win::press(x, y, button),
+                #[cfg(windows)]
                 "end" => win::release(x, y, button),
+                #[cfg(windows)]
                 "cancel" => win::release_pressed(),
-                // 光标模式下悬停与拖拽都是 move：按住没按住由系统自己的按键状态决定
+                #[cfg(windows)]
                 _ => win::move_to(x, y),
+                #[cfg(target_os = "linux")]
+                "begin" => lin::press(x, y, button),
+                #[cfg(target_os = "linux")]
+                "end" => lin::release(x, y, button),
+                #[cfg(target_os = "linux")]
+                "cancel" => lin::release_pressed(),
+                #[cfg(target_os = "linux")]
+                _ => lin::move_to(x, y),
             }
         }
         // 触屏组件的滚轮：位移按「屏高比例」报，先还原成像素再折算
@@ -110,15 +153,21 @@ fn dispatch(cmd: i64, value: &Value) {
             if trace_log::is_enabled() {
                 trace_log::trace(&format!("input 滚轮22(屏比例) dx={dx:.3} dy={dy:.3}"));
             }
+            #[cfg(windows)]
             win::wheel(dx, dy);
+            #[cfg(target_os = "linux")]
+            lin::wheel(dx, dy);
         }
-        // 光标组件的滚轮：像素位移直接进 Windows 的滚轮刻度，不经过手势，也不动光标
+        // 光标组件的滚轮：像素位移直接进系统滚轮刻度，不经过手势，也不动光标
         CMD_SCREEN_WHEEL => {
             let (dx, dy) = (value_of(value, "dx"), value_of(value, "dy"));
             if trace_log::is_enabled() {
                 trace_log::trace(&format!("input 滚轮23(像素) dx={dx:.0} dy={dy:.0}"));
             }
+            #[cfg(windows)]
             win::wheel_pixels(dx, dy);
+            #[cfg(target_os = "linux")]
+            lin::wheel_pixels(dx, dy);
         }
         CMD_SCREEN_KEY_EVENT => {
             // 组合键一次性合成（按下修饰键 → 敲键 → 全部抬起），所以只吃 down，
@@ -126,16 +175,24 @@ fn dispatch(cmd: i64, value: &Value) {
             if value.get("type").and_then(Value::as_str).unwrap_or("down") != "down" {
                 return;
             }
-            win::key(
-                value.get("code").and_then(Value::as_str).unwrap_or(""),
-                value.get("key").and_then(Value::as_str).unwrap_or(""),
-                value.get("mods").and_then(Value::as_i64).unwrap_or(0) as u32,
-            );
+            let code = value.get("code").and_then(Value::as_str).unwrap_or("");
+            let key = value.get("key").and_then(Value::as_str).unwrap_or("");
+            let mods = value.get("mods").and_then(Value::as_i64).unwrap_or(0) as u32;
+            if trace_log::is_enabled() {
+                trace_log::trace(&format!("input 键 code={code} key={key} mods={mods}"));
+            }
+            #[cfg(windows)]
+            win::key(code, key, mods);
+            #[cfg(target_os = "linux")]
+            lin::key(code, key, mods);
         }
         CMD_SCREEN_TEXT => {
             let text = value.get("text").and_then(Value::as_str).unwrap_or("");
             if !text.is_empty() {
+                #[cfg(windows)]
                 win::text(&take(text, MAX_TEXT_LEN));
+                #[cfg(target_os = "linux")]
+                lin::text(&take(text, MAX_TEXT_LEN));
             }
         }
         // CMD_SCREEN_KEY（最近任务 / 主页 / 返回）是安卓导航键，PC 没有对应物，
@@ -153,20 +210,25 @@ pub fn release_all() {
         win::release_pressed();
         win::touch_release_all();
     }
+    #[cfg(target_os = "linux")]
+    {
+        lin::release_pressed();
+        lin::touch_release_all();
+    }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn value_of(value: &Value, key: &str) -> f64 {
     value.get(key).and_then(Value::as_f64).unwrap_or(0.0)
 }
 
 /// 归一化坐标：越界就贴边，别让网页侧的一次浮点误差把光标甩到别的显示器上。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn unit(value: &Value, key: &str) -> f64 {
     value_of(value, key).clamp(0.0, 1.0)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn take(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }

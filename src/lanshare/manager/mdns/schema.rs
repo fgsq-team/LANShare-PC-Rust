@@ -269,7 +269,7 @@ mod tests {
     use super::super::fixture::{phone_packet, service, HERE};
     use super::super::wire::{query_bytes, read_questions, read_records};
     use super::*;
-    use crate::lanshare::manager::device::{MODE_ANDROID, MODE_WIN};
+    use crate::lanshare::manager::device::MODE_ANDROID;
 
     #[test]
     fn reply_advertises_the_android_schema() {
@@ -283,7 +283,7 @@ mod tests {
         assert_eq!(records[1].target, "lanshare.local", "设备名不是 ASCII 时主机名退化成兜底值");
         assert_eq!(txt_value(&records[2].txt, KEY_UUID), Some("a1b2c3d4"));
         assert_eq!(txt_value(&records[2].txt, KEY_VER), Some("5"));
-        assert_eq!(txt_value(&records[2].txt, KEY_MODE), Some(MODE_WIN.to_string().as_str()));
+        assert_eq!(txt_value(&records[2].txt, KEY_MODE), Some(SELF_MODE.to_string().as_str()));
         assert_eq!(records[3].address, "192.168.1.7");
     }
 

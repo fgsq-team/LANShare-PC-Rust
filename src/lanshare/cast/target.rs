@@ -406,6 +406,9 @@ impl Capture {
             Some(backend) => backend.label(),
             #[cfg(windows)]
             None => "共享桌面复制帧",
+            // 非 Windows 没有共享槽，`open()` 一定带后端；补上这一臂只是为了穷尽匹配。
+            #[cfg(not(windows))]
+            None => "无可用抓屏后端",
         }
     }
 
@@ -473,6 +476,29 @@ impl Capture {
 fn capture_into(mail: Arc<crate::web::cast::pipeline::Mailbox>, stop: Arc<AtomicBool>) -> Result<(), String> {
     use crate::web::cast::pipeline::{Captured, Pixels};
 
+    #[cfg(target_os = "linux")]
+    {
+        // Wayland 下 xcap 只能拿到 Xwayland 的空根窗口（实测 capture_image 报
+        // "Cannot find required wayland protocol"），推流线程拿不到帧就立刻发 TYPE_STOP，
+        // 手机端表现为「一到出画面就断」。所以 Linux 优先走 mutter ScreenCast + PipeWire
+        // ——与网页投屏同一条路，已验证能拿到完整桌面。只有建会话失败（非 GNOME 等）
+        // 才退回 xcap：那种环境通常是真·X11，xcap 才有用。
+        use crate::web::cast::source::lin::{monitor, screencast};
+        let (connector, source_w, source_h) = monitor::detect();
+        let (width, height) = encode_size(source_w, source_h);
+        match screencast::open(&connector) {
+            Ok((node, connection)) => {
+                trace_log::trace(&format!(
+                    "cast v5 采集模式: mutter ScreenCast + PipeWire node={node}，屏幕 {source_w}x{source_h} -> 编码 {width}x{height}"
+                ));
+                return gst_screen_loop(node, connection, &mail, &stop, width, height);
+            }
+            Err(error) => {
+                trace_log::trace(&format!("cast v5 mutter ScreenCast 不可用（{error}），退回 xcap"));
+            }
+        }
+    }
+
     let tick = Duration::from_micros(1_000_000 / crate::web::cast::pipeline::SCREEN_FPS as u64);
     let mut capture = Capture::open()?;
     trace_log::trace(&format!("cast v5 采集线程启动: {}", capture.label()));
@@ -487,6 +513,39 @@ fn capture_into(mail: Arc<crate::web::cast::pipeline::Mailbox>, stop: Arc<Atomic
         }
     }
     Ok(())
+}
+
+/// Linux：mutter ScreenCast 拿到的 PipeWire node → gst 出 BGRA 裸帧写进信箱。
+/// `connection` 必须活到采集结束——它是 ScreenCast session 的宿主，提前 drop 会让 node 消失。
+#[cfg(target_os = "linux")]
+fn gst_screen_loop(
+    node: u32,
+    connection: zbus::blocking::Connection,
+    mail: &crate::web::cast::pipeline::Mailbox,
+    stop: &Arc<AtomicBool>,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    use std::io::{BufRead, BufReader};
+
+    use crate::web::cast::source::lin::gst;
+
+    let fps = crate::web::cast::pipeline::SCREEN_FPS;
+    let mut child = gst::spawn_screen(node, width, height, fps)?;
+    let stdout = child.stdout.take().ok_or_else(|| "gst stdout 没打开".to_owned())?;
+    if let Some(stderr) = child.stderr.take() {
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                trace_log::trace(&format!("cast v5 gst: {line}"));
+            }
+        });
+    }
+    let result = gst::read_frames(stdout, mail, stop, None, None, width, height, "v5", "PipeWire");
+    // read_exact 可能正卡在等下一帧：先杀子进程关管道让它立刻返回，再 join。
+    let _ = child.kill();
+    let _ = child.wait();
+    drop(connection);
+    result
 }
 
 /// 采集线程的把手：`Drop` 时置停止位并 join，所以推流循环无论从哪条路径退出（正常、出错、
@@ -680,5 +739,34 @@ mod tests {
         assert!(!send_config(&conn, 64, 64, &[0, 0, 0, 1, 0x41, 0x01]).unwrap(), "只有片段的码流里没有参数集");
         drop(client);
         assert!(send_status(&conn).is_ok(), "控制状态帧应当可写");
+    }
+
+    /// 真机探针（默认 ignored）：Linux 下 capture_into 必须优先走 mutter ScreenCast + gst
+    /// 拿到帧，而不是 xcap（Wayland 下 xcap 报 "Cannot find required wayland protocol"，
+    /// 会让手机端一到出画面就断）。在有 GNOME + PipeWire 的会话里跑：
+    ///   cargo test --lib v5_capture_yields_frames -- --ignored --nocapture
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "需要真实 GNOME/Wayland + PipeWire 会话"]
+    fn v5_capture_yields_frames_via_mutter() {
+        use crate::web::cast::pipeline::Mailbox;
+
+        let mail = Arc::new(Mailbox::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let (m, s) = (Arc::clone(&mail), Arc::clone(&stop));
+        let worker = std::thread::spawn(move || capture_into(m, s));
+        let mut frames = 0usize;
+        for _ in 0..150 {
+            if mail.take().is_some() {
+                frames += 1;
+                if frames >= 3 {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        stop.store(true, Ordering::Release);
+        let _ = worker.join();
+        assert!(frames >= 3, "mutter+gst 应在 15 秒内出至少 3 帧，实际 {frames}");
     }
 }

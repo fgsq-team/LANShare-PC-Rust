@@ -24,7 +24,7 @@ use zbus::zvariant::{OwnedObjectPath, Value};
 ///
 /// 实测（GNOME 46）：PipeWireStreamAdded 是定向发给「建会话那条连接」的，
 /// 另开一条 connection 订阅收不到，必须用 `conn.clone()` 在原连接上加匹配规则。
-pub(super) fn open(connector: &str) -> Result<(u32, Connection), String> {
+pub(crate) fn open(connector: &str) -> Result<(u32, Connection), String> {
     const DEST: &str = "org.gnome.Mutter.ScreenCast";
     const ROOT: &str = "/org/gnome/Mutter/ScreenCast";
 

@@ -20,8 +20,10 @@ use super::manager::{Channel, Kind};
 
 #[cfg(windows)]
 mod win;
+// V5 手机直连被控端（lanshare::cast::target）在 Linux 也要复用这套 mutter/gst 采集，
+// 所以提到 crate 可见——Wayland 下 xcap 只能拿到 Xwayland 空根窗口，抓不到画面。
 #[cfg(target_os = "linux")]
-mod lin;
+pub(crate) mod lin;
 #[cfg(target_os = "macos")]
 mod mac;
 

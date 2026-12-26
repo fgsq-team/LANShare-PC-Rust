@@ -72,7 +72,7 @@ fn xrandr_monitor() -> Option<(String, u32, u32)> {
 }
 
 /// 探测结果：(connector, 宽, 高)。connector 为空表示退回 RecordVirtual。
-pub(super) fn detect() -> (String, u32, u32) {
+pub(crate) fn detect() -> (String, u32, u32) {
     if let Some(found) = drm_monitor().or_else(xrandr_monitor) {
         crate::utils::trace_log::trace(&format!(
             "cast screen 显示器: {} {}x{}",

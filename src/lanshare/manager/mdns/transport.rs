@@ -36,8 +36,18 @@ pub(super) fn pin_iface(socket: &UdpSocket, iface: Ipv4Addr) {
     }
 }
 
-/// 非 Windows 没有可裸调的 WinSock，只能让路由表挑出口网卡。
-#[cfg(not(windows))]
+/// Linux 用 `IP_MULTICAST_IF`（socket2 的 `set_multicast_if_v4`）把出口钉到指定网卡，
+/// 与 Windows 同一语义：多网卡机器上不钉就会从默认路由那块出去，别的子网收不到。
+#[cfg(target_os = "linux")]
+pub(super) fn pin_iface(socket: &UdpSocket, iface: Ipv4Addr) {
+    use socket2::SockRef;
+    if let Err(error) = SockRef::from(socket).set_multicast_if_v4(&iface) {
+        trace_log::trace(&format!("mDNS 把出口钉到 {iface} 失败: {error}"));
+    }
+}
+
+/// 非 Windows、非 Linux 没有可裸调的选项，只能让路由表挑出口网卡。
+#[cfg(not(any(windows, target_os = "linux")))]
 pub(super) fn pin_iface(_socket: &UdpSocket, _iface: Ipv4Addr) {}
 /// 建一个能与别人共用 5353 的 UDP 套接字。
 ///
@@ -84,11 +94,32 @@ pub(super) fn shared_bind() -> Result<UdpSocket, String> {
     }
 }
 
-/// 非 Windows 只能指望 5353 空着：avahi（Linux）与 mDNSResponder（macOS）同样用
-/// `SO_REUSEADDR` 共享该端口，而 std 不给 UDP 设这个选项。要在它们手底下共存得自己写
-/// `sockaddr_in` 的 FFI（BSD 多一个 `sin_len` 字节，与 Linux 布局不同），本机没有对应平台可验证，
-/// 所以先不猜——绑不上就退回 UDP 广播那条通道，功能面与加 mDNS 之前一致。
-#[cfg(not(windows))]
+/// Linux 桌面上 5353 几乎总有主：avahi-daemon（Ubuntu/Fedora 桌面默认装）和
+/// systemd-resolved 都开着 mDNS 应答器，且都以 `SO_REUSEADDR`（有的还带 `SO_REUSEPORT`）
+/// 绑在 `0.0.0.0:5353`。std 的 `UdpSocket::bind` 不给 UDP 设复用选项，裸绑直接
+/// `EADDRINUSE`，于是整条 mDNS 通道在桌面发行版上默默缺席（只剩 UDP 广播那条腿）。
+///
+/// 这里自己用 socket2 建套接字，绑之前先开 `SO_REUSEADDR` 与 `SO_REUSEPORT`；Linux 会把
+/// 组播包复制给所有加入该组的套接字，既不影响 avahi，也能收到对端的组播查询与应答。
+/// （单播包只会落到其中一个套接字，所以本模块的查询一律不带 QU 位，见 `schema::Service::resolve`。）
+#[cfg(target_os = "linux")]
+pub(super) fn shared_bind() -> Result<UdpSocket, String> {
+    use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).map_err(|error| format!("创建 UDP 套接字失败：{error}"))?;
+    socket.set_reuse_address(true).map_err(|error| format!("设置 SO_REUSEADDR 失败：{error}"))?;
+    // SO_REUSEPORT 在部分老内核/容器里可能不支持，失败不致命：只要两边都开了 REUSEADDR，
+    // Linux 的 UDP 共享绑定就成立（实测 avahi 在场时单开 REUSEADDR 也能绑上）。
+    let _ = socket.set_reuse_port(true);
+    let target: SocketAddr = (Ipv4Addr::UNSPECIFIED, PORT).into();
+    socket.bind(&SockAddr::from(target)).map_err(|error| format!("共享绑定 5353 失败：{error}"))?;
+    Ok(socket.into())
+}
+
+/// 其余 Unix（macOS 等）仍只能指望 5353 空着：mDNSResponder 同样用 `SO_REUSEADDR` 共享该端口，
+/// 而 std 不给 UDP 设这个选项。要在它手底下共存得自己写 `sockaddr_in` 的 FFI（BSD 多一个
+/// `sin_len` 字节，与 Linux 布局不同），本机没有对应平台可验证，所以先不猜——绑不上就退回
+/// UDP 广播那条通道，功能面与加 mDNS 之前一致。
+#[cfg(not(any(windows, target_os = "linux")))]
 pub(super) fn shared_bind() -> Result<UdpSocket, String> {
     UdpSocket::bind((Ipv4Addr::UNSPECIFIED, PORT)).map_err(|error| format!("绑定 5353 失败：{error}"))
 }
