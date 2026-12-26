@@ -17,7 +17,7 @@ use super::device::Device;
 use super::proto::{FILE_TYPE_FOLDER, FS_AGREE};
 use super::resume::ResumeStore;
 use super::stream::Conn;
-use super::walk::{TransferMeta, WireFile, avoid_duplication, join_relative};
+use super::walk::{TransferMeta, WireFile, join_relative, resolve_target};
 use super::{Engine, TransferInfo, receive_info};
 
 /// 单个数据块的缓冲区，与原版一致取 1MB。
@@ -114,7 +114,7 @@ pub(crate) fn build_resume_map(store: &ResumeStore, files: &[WireFile]) -> BTree
 fn handle_file(engine: &Engine, store: &ResumeStore, conn: &Conn, file: &WireFile, info: &TransferInfo, enc_data: bool) -> std::io::Result<(bool, String)> {
     let base = base_target(engine, &file.name);
     if file.length <= 0 {
-        let target = landing(&base)?;
+        let target = landing(&base, engine.config().overwrite_existing)?;
         std::fs::File::create(&target)?;
         return Ok((true, target.to_string_lossy().into_owned()));
     }
@@ -129,7 +129,7 @@ fn handle_file(engine: &Engine, store: &ResumeStore, conn: &Conn, file: &WireFil
         received
     };
     if received >= file.length {
-        let final_file = store.finalize_part(&part, &base);
+        let final_file = store.finalize_part(&part, &base, engine.config().overwrite_existing);
         Ok((true, final_file.to_string_lossy().into_owned()))
     } else {
         // 没收完：分段留着，下次重发接着用
@@ -143,7 +143,7 @@ fn handle_folder(engine: &Engine, store: &ResumeStore, conn: &Conn, file: &WireF
     let final_dir = match store.read_target(&stage) {
         Some(name) if !name.is_empty() => PathBuf::from(name),
         _ => {
-            let dir = avoid_duplication(&base_target(engine, &file.name));
+            let dir = resolve_target(&base_target(engine, &file.name), engine.config().overwrite_existing)?;
             std::fs::create_dir_all(&dir)?;
             store.write_target(&stage, &dir.to_string_lossy())?;
             dir
@@ -184,7 +184,7 @@ fn handle_folder(engine: &Engine, store: &ResumeStore, conn: &Conn, file: &WireF
             break;
         }
         if received >= child.length && resumable {
-            store.move_part_to_final(&part, &final_dir, &child.name);
+            store.move_part_to_final(&part, &final_dir, &child.name, engine.config().overwrite_existing);
         }
         total += received;
     }
@@ -258,11 +258,11 @@ fn base_target(engine: &Engine, name: &str) -> PathBuf {
 }
 
 /// 落盘前先重名查重（原版 `landingPathOf`）。
-fn landing(base: &Path) -> std::io::Result<PathBuf> {
+fn landing(base: &Path, overwrite: bool) -> std::io::Result<PathBuf> {
     if let Some(parent) = base.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    Ok(avoid_duplication(base))
+    resolve_target(base, overwrite)
 }
 
 /// 打开分段：有断点就追加，否则新建。

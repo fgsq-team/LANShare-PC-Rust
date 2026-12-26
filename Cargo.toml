@@ -1,6 +1,6 @@
 [package]
 name = "LANShare-RS"
-version = "2.2.0"
+version = "2.2.1"
 edition = "2024"
 
 # 库名得给一个：包名里的 `-` 会被 Cargo 换成 `_`，得到的 crate 名 `LANShare_RS`
@@ -24,7 +24,7 @@ name = "lanshare_rs"
 # 找不到或格式不对时 build.rs 直接让构建失败，不静默退回默认值——那种现象只是界面上
 # 「永远没更新」，不看二进制里的数根本查不出来。
 [package.metadata.lanshare]
-version-code = 2612018
+version-code = 2612026
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -33,7 +33,7 @@ aes = "0.9"
 cipher = "0.5"
 md-5 = "0.11"
 rusqlite = { version = "0.42.0", features = ["bundled"] }
-windui = "0.33"
+windui = "0.41.0"
 # 托盘与桌面通知全走 windui 自己的后端（0.32 起原生：Windows Shell_NotifyIcon、
 # Linux D-Bus StatusNotifierItem + freedesktop Notifications），不额外拉 tray-icon / notify-rust。
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "gif", "webp", "bmp", "tiff", "png"] }

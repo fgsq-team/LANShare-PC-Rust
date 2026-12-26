@@ -13,7 +13,7 @@ use super::crypto::dec_data;
 use super::device::Device;
 use super::proto::{FS_BREAK, FS_CLOSE, FS_DATA, FS_END, FS_NEXT, HEADER_LEN, Packet, Payload};
 use super::stream::Conn;
-use super::walk::{avoid_duplication, join_relative, size_str};
+use super::walk::{join_relative, resolve_target, size_str};
 use super::{Engine, TransferInfo};
 
 /// 单个数据帧上限：原版发送侧用 2MB 缓冲区，收侧要能接住。
@@ -126,7 +126,7 @@ fn receive_folder(engine: &Engine, conn: &Conn, root: &Path, info: &TransferInfo
         let child_length = payload.i64();
         // 原版发送的是「去掉父目录前缀」的相对路径，里面已经带了顶层文件夹名
         let relative = payload.string();
-        let target = avoid_duplication(&join_relative(root, &relative));
+        let target = resolve_target(&join_relative(root, &relative), engine.config().overwrite_existing)?;
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -145,7 +145,7 @@ fn receive_folder(engine: &Engine, conn: &Conn, root: &Path, info: &TransferInfo
 /// 收一个单文件。
 fn receive_single(engine: &Engine, conn: &Conn, root: &Path, info: &TransferInfo, file: &LegacyFile, enc_data: bool) -> std::io::Result<(bool, String)> {
     std::fs::create_dir_all(root)?;
-    let target = avoid_duplication(&root.join(&file.name));
+    let target = resolve_target(&root.join(&file.name), engine.config().overwrite_existing)?;
     let mut out = std::fs::File::create(&target)?;
     let received = recv_stream(engine, conn, info, &mut out, enc_data, 0, file.length, file.length)?;
     drop(out);

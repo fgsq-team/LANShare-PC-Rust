@@ -778,6 +778,7 @@ fn settings_body(ui: &Ui, tx: &Sender<Msg>) -> Element {
                     section("传输"),
                     Element::checkbox("给文件数据块逐字节混淆", ui.f_enc_data).width_match(),
                     Element::checkbox("收到文件时不再询问，直接接收", ui.f_accept_recv).width_match(),
+                    Element::checkbox("允许覆盖同名文件/文件夹", ui.f_overwrite_existing).width_match(),
                     Element::checkbox("允许与本机重复测试（不跳过自己发的包）", ui.f_same_host).width_match(),
                 ]),
             ),

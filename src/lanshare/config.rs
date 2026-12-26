@@ -81,6 +81,8 @@ pub struct Config {
     pub enc_data: bool,
     /// 收到文件是否无需确认直接接收。
     pub accept_recv_files: bool,
+    /// 收到同名文件/文件夹时是否直接覆盖（默认关，保持原版加 `(n)` 避重名）。
+    pub overwrite_existing: bool,
     /// 是否响应静音/恢复音量广播。
     pub receive_mute: bool,
     /// 是否保存聊天记录到 SQLite。
@@ -132,6 +134,7 @@ impl Default for Config {
             message_key: derive_message_key(DEFAULT_MESSAGE_KEY),
             enc_data: false,
             accept_recv_files: true,
+            overwrite_existing: false,
             receive_mute: false,
             save_message: true,
             theme: String::new(),
@@ -286,6 +289,7 @@ impl Config {
         config.discovery_mode = normalize_discovery_mode(get("discovery_mode").and_then(|value| value.trim().parse().ok()).unwrap_or(defaults.discovery_mode));
         config.enc_data = read_bool(get("enc_data"), false);
         config.accept_recv_files = read_bool(get("accept_recv_files"), true);
+        config.overwrite_existing = read_bool(get("overwrite_existing"), false);
         config.receive_mute = read_bool(get("receive_mute"), false);
         config.save_message = read_bool(get("save_message"), true);
         config.allow_same_host_test = read_bool(get("allow_same_host_test"), false);
@@ -318,6 +322,7 @@ impl Config {
         out.push_str(&format!("discovery_mode={}\n", normalize_discovery_mode(self.discovery_mode)));
         out.push_str(&format!("enc_data={}\n", bool_text(self.enc_data)));
         out.push_str(&format!("accept_recv_files={}\n", bool_text(self.accept_recv_files)));
+        out.push_str(&format!("overwrite_existing={}\n", bool_text(self.overwrite_existing)));
         out.push_str(&format!("receive_mute={}\n", bool_text(self.receive_mute)));
         out.push_str(&format!("save_message={}\n", bool_text(self.save_message)));
         out.push_str(&format!("allow_same_host_test={}\n", bool_text(self.allow_same_host_test)));
@@ -502,6 +507,9 @@ mod tests {
         assert!(Config::parse("auto_start=true\n").autostart);
         assert!(!Config::parse("auto_start=0\n").autostart);
         assert!(Config::default().render().contains("auto_start=false\n"));
+        assert!(!Config::default().overwrite_existing);
+        assert!(Config::parse("overwrite_existing=true\n").overwrite_existing);
+        assert!(Config::default().render().contains("overwrite_existing=false\n"));
     }
 
     #[test]

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use super::crypto::stable_id;
 use super::device::now_ms;
-use super::walk::avoid_duplication;
+use super::walk::resolve_target;
 
 /// 续传根目录名。
 pub const RESUME_DIR: &str = ".lanshare_resume";
@@ -94,12 +94,12 @@ impl ResumeStore {
         Some(String::from_utf8_lossy(&text).into_owned())
     }
 
-    /// 分段完成 -> 正式文件（重名时自动加序号），返回最终路径。
-    pub fn finalize_part(&self, part: &Path, target_file: &Path) -> PathBuf {
+    /// 分段完成 -> 正式文件（重名时按设置加序号或覆盖），返回最终路径。
+    pub fn finalize_part(&self, part: &Path, target_file: &Path, overwrite: bool) -> PathBuf {
         if let Some(parent) = target_file.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let final_file = avoid_duplication(target_file);
+        let final_file = resolve_target(target_file, overwrite).unwrap_or_else(|_| target_file.to_path_buf());
         if part.exists() {
             move_file(part, &final_file);
         }
@@ -107,7 +107,7 @@ impl ResumeStore {
     }
 
     /// 把某个子文件的分段搬到目标目录里（保留相对路径），已存在且同大小就丢弃分段。
-    pub fn move_part_to_final(&self, part: &Path, final_dir: &Path, relative_name: &str) {
+    pub fn move_part_to_final(&self, part: &Path, final_dir: &Path, relative_name: &str, overwrite: bool) {
         if relative_name.is_empty() || !part.exists() {
             return;
         }
@@ -115,13 +115,22 @@ impl ResumeStore {
         if let Some(parent) = target.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let same = std::fs::metadata(&target)
-            .ok()
-            .zip(std::fs::metadata(part).ok())
-            .is_some_and(|(target_meta, part_meta)| target_meta.len() == part_meta.len());
-        if same {
-            let _ = std::fs::remove_file(part);
-            return;
+        if overwrite {
+            // 覆盖模式下先清掉旧文件，免得 renameTo 在 Windows 上撞已存在目标失败
+            if target.is_dir() {
+                let _ = std::fs::remove_dir_all(&target);
+            } else if target.exists() {
+                let _ = std::fs::remove_file(&target);
+            }
+        } else {
+            let same = std::fs::metadata(&target)
+                .ok()
+                .zip(std::fs::metadata(part).ok())
+                .is_some_and(|(target_meta, part_meta)| target_meta.len() == part_meta.len());
+            if same {
+                let _ = std::fs::remove_file(part);
+                return;
+            }
         }
         move_file(part, &target);
     }
@@ -243,16 +252,22 @@ mod tests {
         let part = store.file_part("z");
         std::fs::write(&part, b"content").unwrap();
         let target = out.join("note.txt");
-        let first = store.finalize_part(&part, &target);
+        let first = store.finalize_part(&part, &target, false);
         assert_eq!(first, target);
         assert!(!part.exists(), "分段用完后必须被搬走");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "content");
         // 已有同名文件时加序号
         let part2 = store.file_part("z2");
         std::fs::write(&part2, b"more").unwrap();
-        let second = store.finalize_part(&part2, &target);
+        let second = store.finalize_part(&part2, &target, false);
         assert_eq!(second.file_name().unwrap(), "note(1).txt");
         assert_eq!(std::fs::read_to_string(&second).unwrap(), "more");
+        // 开启覆盖时直接落到原路径
+        let part3 = store.file_part("z3");
+        std::fs::write(&part3, b"final").unwrap();
+        let third = store.finalize_part(&part3, &target, true);
+        assert_eq!(third, target);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "final");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -264,13 +279,13 @@ mod tests {
         let part = store.child_part("d", "c");
         std::fs::create_dir_all(&stage).unwrap();
         std::fs::write(&part, b"12345").unwrap();
-        store.move_part_to_final(&part, &final_dir, "sub/a.txt");
+        store.move_part_to_final(&part, &final_dir, "sub/a.txt", false);
         let target = final_dir.join("sub").join("a.txt");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "12345");
         assert!(!part.exists());
         // 同大小的目标已存在：丢弃分段，不动目标
         std::fs::write(store.child_part("d", "c2"), b"xxxxx").unwrap();
-        store.move_part_to_final(&store.child_part("d", "c2"), &final_dir, "sub/a.txt");
+        store.move_part_to_final(&store.child_part("d", "c2"), &final_dir, "sub/a.txt", false);
         assert!(!store.child_part("d", "c2").exists());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "12345");
         let _ = std::fs::remove_dir_all(&root);

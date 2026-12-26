@@ -660,6 +660,7 @@ pub struct Ui {
     pub f_font_size: Signal<String>,
     pub f_enc_data: Signal<bool>,
     pub f_accept_recv: Signal<bool>,
+    pub f_overwrite_existing: Signal<bool>,
     pub f_save_message: Signal<bool>,
     pub f_same_host: Signal<bool>,
     /// 内置图片预览器开关（原版 `useInternalImagePreview`）。
@@ -767,6 +768,7 @@ impl Ui {
             f_font_size: signal(String::new()),
             f_enc_data: signal(false),
             f_accept_recv: signal(false),
+            f_overwrite_existing: signal(false),
             f_save_message: signal(false),
             f_same_host: signal(false),
             f_internal_preview: signal(true),
@@ -1038,6 +1040,7 @@ impl Ui {
         put(self.f_font_size, config.font_size.to_string());
         put(self.f_enc_data, config.enc_data);
         put(self.f_accept_recv, config.accept_recv_files);
+        put(self.f_overwrite_existing, config.overwrite_existing);
         put(self.f_save_message, config.save_message);
         put(self.f_same_host, config.allow_same_host_test);
         put(self.f_internal_preview, config.use_internal_image_preview);
@@ -1080,6 +1083,7 @@ impl Ui {
         config.font_family = self.f_font_family.get();
         config.enc_data = self.f_enc_data.get();
         config.accept_recv_files = self.f_accept_recv.get();
+        config.overwrite_existing = self.f_overwrite_existing.get();
         config.save_message = self.f_save_message.get();
         config.allow_same_host_test = self.f_same_host.get();
         config.use_internal_image_preview = self.f_internal_preview.get();

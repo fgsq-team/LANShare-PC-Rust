@@ -184,6 +184,20 @@ pub fn avoid_duplication(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// 接收落点：开启「覆盖同名文件」时直接返回原路径，并先清掉已存在的同名文件/文件夹；
+/// 关闭时维持原版的 `name(n).ext` 避重名策略。
+pub fn resolve_target(path: &Path, overwrite: bool) -> std::io::Result<PathBuf> {
+    if !overwrite || !path.exists() {
+        return Ok(avoid_duplication(path));
+    }
+    if path.is_dir() {
+        std::fs::remove_dir_all(path)?;
+    } else {
+        std::fs::remove_file(path)?;
+    }
+    Ok(path.to_path_buf())
+}
+
 /// 把协议里的相对路径落到根目录下：分隔符归一化，并丢掉 `.`/`..` 片段。
 ///
 /// 对端发来的路径不可信，`..` 一律忽略，避免写到保存目录外面。
@@ -360,6 +374,26 @@ mod tests {
         let folder = root.join("没有扩展名");
         std::fs::create_dir_all(&folder).unwrap();
         assert_eq!(avoid_duplication(&folder).file_name().unwrap(), "没有扩展名(1)");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_target_overwrites_files_and_folders_when_enabled() {
+        let root = temp_dir("overwrite");
+        let file = root.join("report.pdf");
+        std::fs::write(&file, b"old").unwrap();
+        assert_eq!(resolve_target(&file, false).unwrap().file_name().unwrap(), "report(1).pdf");
+        assert_eq!(resolve_target(&file, true).unwrap(), file);
+        assert!(!file.exists(), "覆盖模式下要先清掉旧目标，腾出落点");
+        std::fs::write(&file, b"new").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
+
+        let folder = root.join("photos");
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        std::fs::write(folder.join("sub/old.txt"), b"old").unwrap();
+        assert_eq!(resolve_target(&folder, false).unwrap().file_name().unwrap(), "photos(1)");
+        assert_eq!(resolve_target(&folder, true).unwrap(), folder);
+        assert!(!folder.join("sub").exists(), "覆盖文件夹要清掉旧内容，避免与新文件混在一起");
         let _ = std::fs::remove_dir_all(&root);
     }
 

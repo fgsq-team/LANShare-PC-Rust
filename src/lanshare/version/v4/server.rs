@@ -11,7 +11,7 @@ use super::crypto::dec_data;
 use super::device::Device;
 use super::proto::{FILE_TYPE_FOLDER, FS_AGREE, FS_MESSAGE, FS_SCREEN_SHARE, FS_SHARE_FILE};
 use super::stream::Conn;
-use super::walk::{TransferMeta, WireFile, avoid_duplication, join_relative};
+use super::walk::{TransferMeta, WireFile, join_relative, resolve_target};
 use super::{Engine, TransferInfo, receive_info};
 
 /// 单个数据块的缓冲区，与原版一致取 1MB。
@@ -76,9 +76,9 @@ pub fn receive(engine: &Engine, conn: Conn, from: Device, enc_data: bool, meta: 
     Ok(())
 }
 
-/// 收一个单文件：落在保存根目录下，重名自动加序号。
+/// 收一个单文件：落在保存根目录下，重名按设置决定加序号或直接覆盖。
 fn handle_file(engine: &Engine, conn: &Conn, file: &WireFile, info: &TransferInfo, enc_data: bool) -> std::io::Result<(bool, String)> {
-    let target = avoid_duplication(&join_relative(&engine.config().save_root(), &file.name));
+    let target = resolve_target(&join_relative(&engine.config().save_root(), &file.name), engine.config().overwrite_existing)?;
     if file.length <= 0 {
         std::fs::create_dir_all(parent_of(&target))?;
         std::fs::File::create(&target)?;
@@ -93,7 +93,7 @@ fn handle_file(engine: &Engine, conn: &Conn, file: &WireFile, info: &TransferInf
 
 /// 收一个文件夹：子文件名是相对基准目录的 POSIX 路径，逐个建目录后连续收流。
 fn handle_folder(engine: &Engine, conn: &Conn, file: &WireFile, info: &TransferInfo, enc_data: bool) -> std::io::Result<(bool, String)> {
-    let folder = avoid_duplication(&join_relative(&engine.config().save_root(), &file.name));
+    let folder = resolve_target(&join_relative(&engine.config().save_root(), &file.name), engine.config().overwrite_existing)?;
     std::fs::create_dir_all(&folder)?;
     let mut total = 0i64;
     for child in &file.children {
