@@ -18,21 +18,23 @@
 //! 关掉控制或连接断开时会把还按着的键鼠抬起来，不给本机留一个卡住的鼠标。
 //!
 //! 平台实现：`win.rs`（SendInput + 触摸）、`lin.rs`（X11 XTest 鼠标键盘，外加
-//! `lin/touch.rs` 的 mutter RemoteDesktop 真触摸）。macOS 还没有注入实现，
-//! `model()` 返回 `None`，网页端据此不显示「控制」。
+//! `lin/touch.rs` 的 mutter RemoteDesktop 真触摸）、`mac.rs`（CoreGraphics CGEvent，
+//! 需「辅助功能」授权；没有真触摸接口，`via:"touch"` 回退鼠标事件）。
 
 #[cfg(windows)]
 mod win;
 #[cfg(target_os = "linux")]
 mod lin;
+#[cfg(target_os = "macos")]
+mod mac;
 
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use crate::utils::trace_log;
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use super::manager::{
     CMD_SCREEN_KEY, CMD_SCREEN_KEY_EVENT, CMD_SCREEN_SCROLL, CMD_SCREEN_TEXT, CMD_SCREEN_TOUCH,
     CMD_SCREEN_WHEEL,
@@ -48,10 +50,16 @@ pub fn touch_mapped() -> bool {
     TOUCH_MAPPED.load(Ordering::Relaxed)
 }
 
+/// 请求系统弹出输入注入授权框（macOS 的「辅助功能」）。其它平台无需授权，空操作。
+pub fn request_permission() {
+    #[cfg(target_os = "macos")]
+    mac::prompt_permission();
+}
+
 /// 本机的指针输入模型；`None` = 这台机器还没有注入实现，网页端不该显示「控制」。
 /// Windows 和 X11 会话都是原生光标（`cursor`）；没有 X11/XTest 的纯 Wayland 会话返回
 /// `None`——XTest 注入不透传给 Wayland 原生客户端，那种机器得走 portal，补上之前
-/// 不能让网页以为控制已经拿到。
+/// 不能让网页以为控制已经拿到。macOS 在拿到「辅助功能」授权后同样是 `cursor`。
 pub fn model() -> Option<&'static str> {
     #[cfg(windows)]
     {
@@ -61,27 +69,31 @@ pub fn model() -> Option<&'static str> {
     {
         lin::available().then_some("cursor")
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        mac::available().then_some("cursor")
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         None
     }
 }
 
 /// 单条文本注入的上限：粘贴一整篇文档不该变成几千次假按键。
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 const MAX_TEXT_LEN: usize = 2000;
 
 /// 处理一条已授权「控制」之后的输入命令。调用方负责 `control` 开关与通道归属。
 pub fn on_command(cmd: i64, value: &Value) {
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     dispatch(cmd, value);
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         let _ = (cmd, value);
     }
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn dispatch(cmd: i64, value: &Value) {
     match cmd {
         CMD_SCREEN_TOUCH => {
@@ -107,6 +119,8 @@ fn dispatch(cmd: i64, value: &Value) {
                 let tag = if touch { "触摸" } else { "指针" };
                 #[cfg(target_os = "linux")]
                 let tag = if touch { "触摸(mutter)" } else { "指针(X11)" };
+                #[cfg(target_os = "macos")]
+                let tag = if touch { "触摸(鼠标回退)" } else { "指针(CGEvent)" };
                 trace_log::trace(&format!(
                     "input {tag} {phase} id={} btn={button} pt={pt} x={x:.3} y={y:.3}",
                     value.get("id").and_then(Value::as_i64).unwrap_or(0).max(0)
@@ -145,6 +159,14 @@ fn dispatch(cmd: i64, value: &Value) {
                 "cancel" => lin::release_pressed(),
                 #[cfg(target_os = "linux")]
                 _ => lin::move_to(x, y),
+                #[cfg(target_os = "macos")]
+                "begin" => mac::press(x, y, button),
+                #[cfg(target_os = "macos")]
+                "end" => mac::release(x, y, button),
+                #[cfg(target_os = "macos")]
+                "cancel" => mac::release_pressed(),
+                #[cfg(target_os = "macos")]
+                _ => mac::move_to(x, y),
             }
         }
         // 触屏组件的滚轮：位移按「屏高比例」报，先还原成像素再折算
@@ -157,6 +179,8 @@ fn dispatch(cmd: i64, value: &Value) {
             win::wheel(dx, dy);
             #[cfg(target_os = "linux")]
             lin::wheel(dx, dy);
+            #[cfg(target_os = "macos")]
+            mac::wheel(dx, dy);
         }
         // 光标组件的滚轮：像素位移直接进系统滚轮刻度，不经过手势，也不动光标
         CMD_SCREEN_WHEEL => {
@@ -168,6 +192,8 @@ fn dispatch(cmd: i64, value: &Value) {
             win::wheel_pixels(dx, dy);
             #[cfg(target_os = "linux")]
             lin::wheel_pixels(dx, dy);
+            #[cfg(target_os = "macos")]
+            mac::wheel_pixels(dx, dy);
         }
         CMD_SCREEN_KEY_EVENT => {
             // 组合键一次性合成（按下修饰键 → 敲键 → 全部抬起），所以只吃 down，
@@ -185,6 +211,8 @@ fn dispatch(cmd: i64, value: &Value) {
             win::key(code, key, mods);
             #[cfg(target_os = "linux")]
             lin::key(code, key, mods);
+            #[cfg(target_os = "macos")]
+            mac::key(code, key, mods);
         }
         CMD_SCREEN_TEXT => {
             let text = value.get("text").and_then(Value::as_str).unwrap_or("");
@@ -193,6 +221,8 @@ fn dispatch(cmd: i64, value: &Value) {
                 win::text(&take(text, MAX_TEXT_LEN));
                 #[cfg(target_os = "linux")]
                 lin::text(&take(text, MAX_TEXT_LEN));
+                #[cfg(target_os = "macos")]
+                mac::text(&take(text, MAX_TEXT_LEN));
             }
         }
         // CMD_SCREEN_KEY（最近任务 / 主页 / 返回）是安卓导航键，PC 没有对应物，
@@ -215,20 +245,25 @@ pub fn release_all() {
         lin::release_pressed();
         lin::touch_release_all();
     }
+    #[cfg(target_os = "macos")]
+    {
+        mac::release_pressed();
+        mac::touch_release_all();
+    }
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn value_of(value: &Value, key: &str) -> f64 {
     value.get(key).and_then(Value::as_f64).unwrap_or(0.0)
 }
 
 /// 归一化坐标：越界就贴边，别让网页侧的一次浮点误差把光标甩到别的显示器上。
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn unit(value: &Value, key: &str) -> f64 {
     value_of(value, key).clamp(0.0, 1.0)
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn take(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }

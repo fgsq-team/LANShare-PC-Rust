@@ -132,6 +132,11 @@ socket2 = { version = "0.6", features = ["all"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 xcap = "0.9"
 nokhwa = { version = "0.10", features = ["input-avfoundation"] }
+# 网页/直连投屏的键鼠注入走 ApplicationServices 的 CGEvent；这两个 crate 已在锁文件里
+# （xcap 的 ScreenCaptureKit 依赖），不新增构建期依赖。
+objc2 = "0.6.5"
+objc2-core-graphics = { version = "0.3.2", features = ["CGEventTypes", "CGRemoteOperation", "CGEventSource"] }
+objc2-core-foundation = "0.3.2"
 
 # exe 的图标与版本信息由 build.rs 直接调 Windows SDK 的 rc.exe 生成，不引构建期依赖：
 # 那个 crate 靠环境变量猜 rc.exe 的位置，猜歪了只是少个图标，构建照样绿。

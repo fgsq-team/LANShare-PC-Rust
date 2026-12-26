@@ -24,8 +24,10 @@ mod win;
 // 所以提到 crate 可见——Wayland 下 xcap 只能拿到 Xwayland 空根窗口，抓不到画面。
 #[cfg(target_os = "linux")]
 pub(crate) mod lin;
+// V5 直连被控端（lanshare::cast::target）在 macOS 也要复用这套 ScreenCaptureKit 采集
+// 与权限提示常量，所以提到 crate 可见。
 #[cfg(target_os = "macos")]
-mod mac;
+pub(crate) mod mac;
 
 /// 采集线程入口。由 `Channel::spawn_capture` 在独立线程里调用。
 ///

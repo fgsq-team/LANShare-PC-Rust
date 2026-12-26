@@ -81,7 +81,9 @@ fn start_stream() -> Result<(xcap::VideoRecorder, Receiver<xcap::Frame>), String
         .ok_or_else(|| "没有可用显示器".to_owned())?;
     let options = xcap::VideoRecorderOptions::default()
         .fps(pipeline::SCREEN_FPS)
-        .output_size(xcap::OutputSize::Logical);
+        .output_size(xcap::OutputSize::Logical)
+        // 手机选「触摸映射」时画面里不该出现鼠标箭头（和 Windows DXGI 的 show_cursor 对齐）
+        .captures_cursor(!crate::web::cast::input::touch_mapped());
     let (recorder, frames) = monitor
         .video_recorder_with_options(options)
         .map_err(|error| format!("ScreenCaptureKit 起不来：{error}{PERMISSION_HINT}"))?;

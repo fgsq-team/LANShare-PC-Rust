@@ -634,11 +634,17 @@ impl Channel {
     /// 鼠标键，否则网页在半途断开会把本机的左键留在「按下」状态——后面每一次点击
     /// 都会变成拖拽。
     fn request_control(&self, on: bool, peer: &str) {
+        let supported = input::model().is_some();
+        if on && !supported {
+            // macOS 上多半是还没给「辅助功能」权限：趁用户点控制的这一刻拉起系统授权框，
+            // 授权后再点一次就能生效；其它平台是空操作。
+            input::request_permission();
+        }
         let (active, flipped) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let previous = inner.control;
             // 本机做不到就直接把 control 留在 false，网页端据此纠正「控制」按钮
-            inner.control = on && input::model().is_some();
+            inner.control = on && supported;
             self.broadcast(&inner);
             (inner.control, inner.control != previous)
         };

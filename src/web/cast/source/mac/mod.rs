@@ -11,7 +11,7 @@ use crate::web::cast::manager::{Channel, Kind};
 use crate::web::cast::pipeline;
 
 /// 两个后端都靠 TCC 授权，没授权时底层只回一句英文错误，网页端看不懂。
-const PERMISSION_HINT: &str =
+pub(crate) const PERMISSION_HINT: &str =
     "（系统设置 → 隐私与安全性 → 屏幕录制 / 摄像头，给运行本程序的终端或应用授权后重试）";
 
 /// 采集入口：这里只分发。

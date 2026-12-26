@@ -27,6 +27,12 @@ use crate::web::cast::input;
 /// 控制状态心跳，与安卓 `ScreenCastSender` 的 3 秒一致。
 const STATUS_INTERVAL: Duration = Duration::from_secs(3);
 
+/// 非 macOS 平台不需要权限提示；macOS 上复用网页投屏那一句（辅助功能另算，见 `input::mac`）。
+#[cfg(target_os = "macos")]
+const PERMISSION_HINT: &str = crate::web::cast::source::mac::PERMISSION_HINT;
+#[cfg(not(target_os = "macos"))]
+const PERMISSION_HINT: &str = "";
+
 /// 一条「对方看本机」的会话。句柄留在 [`super`] 里只为「停止共享」与横幅状态。
 pub struct Session {
     device: Device,
@@ -40,6 +46,12 @@ pub struct Session {
 impl Session {
     /// 用户已同意（`1102` 已写出）之后调用：起线程并交回句柄。
     pub(super) fn start(conn: Conn, device: Device) -> Arc<Self> {
+        // macOS 直连投屏的控制靠 CGEvent，第一次被控时若还没给「辅助功能」权限就
+        // 借用户点「同意」这一刻弹系统授权框，免得控制一直静默失效。
+        #[cfg(target_os = "macos")]
+        if input::model().is_none() {
+            input::request_permission();
+        }
         let session = Arc::new(Self {
             device,
             conn,
@@ -361,12 +373,28 @@ struct Capture {
     backend: Option<Backend>,
 }
 
-/// 真正的抓屏实现：DXGI 桌面复制优先，拿不到就退回 xcap 逐帧抓屏（30~40ms/帧）。
+/// 真正的抓屏实现：Windows 走 DXGI 桌面复制，macOS 走 ScreenCaptureKit 常驻会话，
+/// 拿不到再退回 xcap 逐帧抓屏（30~40ms/帧）。
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 enum Backend {
     #[cfg(windows)]
     Dxgi(Box<crate::web::cast::dxgi::Duplicator>),
+    #[cfg(target_os = "macos")]
+    ScreenCaptureKit {
+        recorder: xcap::VideoRecorder,
+        frames: std::sync::mpsc::Receiver<xcap::Frame>,
+    },
     Xcap { monitor: xcap::Monitor, failures: u32 },
+}
+
+/// ScreenCaptureKit 会话退出时必须 `stop()`：xcap 的 `VideoRecorder` 没有 `Drop`。
+#[cfg(target_os = "macos")]
+impl Drop for Backend {
+    fn drop(&mut self) {
+        if let Self::ScreenCaptureKit { recorder, .. } = self {
+            let _ = recorder.stop();
+        }
+    }
 }
 
 /// 订阅共享槽这一步的结果。
@@ -396,8 +424,14 @@ impl Capture {
         }
         #[cfg(not(windows))]
         {
-            let _ = forced;
-            Ok(Self { backend: Some(Backend::open()?) })
+            #[cfg(target_os = "macos")]
+            let backend = if forced.eq_ignore_ascii_case("xcap") { Backend::xcap()? } else { Backend::open()? };
+            #[cfg(not(target_os = "macos"))]
+            let backend = {
+                let _ = &forced;
+                Backend::open()?
+            };
+            Ok(Self { backend: Some(backend) })
         }
     }
 
@@ -626,12 +660,42 @@ impl Backend {
                 Err(error) => trace_log::trace(&format!("cast v5 桌面复制不可用（{error}），改用 xcap")),
             }
         }
+        #[cfg(target_os = "macos")]
+        {
+            match Self::sckit() {
+                Ok(backend) => return Ok(backend),
+                Err(error) => trace_log::trace(&format!("cast v5 ScreenCaptureKit 不可用（{error}），改用 xcap")),
+            }
+        }
         Self::xcap()
+    }
+
+    /// macOS：与网页投屏同一套 ScreenCaptureKit 常驻会话，一次建好后帧由回调送出。
+    /// 按逻辑分辨率取帧，与 `monitor_size(0)` / 鼠标注入的点坐标同口径。
+    #[cfg(target_os = "macos")]
+    fn sckit() -> Result<Self, String> {
+        let monitor = xcap::Monitor::all()
+            .map_err(|error| format!("枚举显示器失败：{error}"))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| "没有可用显示器".to_owned())?;
+        let options = xcap::VideoRecorderOptions::default()
+            .fps(crate::web::cast::pipeline::SCREEN_FPS)
+            .output_size(xcap::OutputSize::Logical)
+            .captures_cursor(!crate::web::cast::input::touch_mapped())
+            .excludes_own_windows(true);
+        let (recorder, frames) = monitor
+            .video_recorder_with_options(options)
+            .map_err(|error| format!("ScreenCaptureKit 起不来：{error}{PERMISSION_HINT}"))?;
+        recorder
+            .start()
+            .map_err(|error| format!("ScreenCaptureKit 启动失败：{error}{PERMISSION_HINT}"))?;
+        Ok(Self::ScreenCaptureKit { recorder, frames })
     }
 
     fn xcap() -> Result<Self, String> {
         let monitor = xcap::Monitor::all()
-            .map_err(|error| format!("枚举显示器失败：{error}"))?
+            .map_err(|error| format!("枚举显示器失败：{error}{PERMISSION_HINT}"))?
             .into_iter()
             .next()
             .ok_or_else(|| "没有可用显示器".to_owned())?;
@@ -642,15 +706,19 @@ impl Backend {
         match self {
             #[cfg(windows)]
             Self::Dxgi(_) => "DXGI 桌面复制",
+            #[cfg(target_os = "macos")]
+            Self::ScreenCaptureKit { .. } => "ScreenCaptureKit 常驻会话",
             Self::Xcap { .. } => "xcap 逐帧抓屏",
         }
     }
 
-    /// 取一帧。`None` = 画面没有变化（只可能出在桌面复制这条路上）。
+    /// 取一帧。`None` = 画面没有变化（只可能出在桌面复制 / SCKit 常驻会话这两条路上）。
     fn grab(&mut self) -> Result<Option<Shot>, String> {
         match self {
             #[cfg(windows)]
             Self::Dxgi(duplicator) => Self::grab_dxgi(duplicator),
+            #[cfg(target_os = "macos")]
+            Self::ScreenCaptureKit { recorder, frames } => Self::grab_sckit(recorder, frames),
             Self::Xcap { monitor, failures } => Self::grab_xcap(monitor, failures),
         }
     }
@@ -678,6 +746,25 @@ impl Backend {
         Err("桌面复制会话反复失效".to_owned())
     }
 
+    /// ScreenCaptureKit 常驻会话取帧：回调送来的帧直接进零容量通道，等一拍（33ms）没有
+    /// 新帧就当画面静止；通道断开直接报错让采集线程退出，不空转。
+    #[cfg(target_os = "macos")]
+    fn grab_sckit(
+        recorder: &mut xcap::VideoRecorder,
+        frames: &mut std::sync::mpsc::Receiver<xcap::Frame>,
+    ) -> Result<Option<Shot>, String> {
+        match frames.recv_timeout(Duration::from_millis(33)) {
+            Ok(frame) => {
+                Ok(Some(Shot { width: frame.width, height: frame.height, pixels: Arc::new(frame.raw), bgra: false }))
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = recorder.stop();
+                Err("ScreenCaptureKit 帧通道断开".to_owned())
+            }
+        }
+    }
+
     /// 逐帧抓屏：一帧 30~40ms，帧率天然被采集侧压住。偶发失败等一下再看，
     /// 连续失败（显示器被拔掉、系统持续拒绝）才判定这条会话没救。
     fn grab_xcap(monitor: &mut xcap::Monitor, failures: &mut u32) -> Result<Option<Shot>, String> {
@@ -689,7 +776,7 @@ impl Backend {
             Err(error) => {
                 *failures += 1;
                 if *failures >= 30 {
-                    return Err(format!("连续 {failures} 次抓屏失败：{error}"));
+                    return Err(format!("连续 {failures} 次抓屏失败：{error}{PERMISSION_HINT}"));
                 }
                 std::thread::sleep(Duration::from_millis(50));
                 Ok(None)

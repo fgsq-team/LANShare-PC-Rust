@@ -86,7 +86,9 @@ impl Widget for BottomProbe {
         // 滚完仍算「贴底」、同帧就被钉回去——滚轮看着整个失效，只有把视口一次拖出容差（拽滚动条）
         // 才解得开。
         let entered = self.shared.last.get() != conv_key;
-        let at_bottom = scroll_y + view_h >= content_h;
+        // `scroll_y` 可能是本探针上一轮回调刚设的 `i32::MAX`（尚未被本帧 `arrange_scroll` 钳制，
+        // 例如同一帧多轮响应式广播）；在 i32 里加 `view_h` 会溢出 panic，升到 i64 再比较。
+        let at_bottom = i64::from(scroll_y) + i64::from(view_h) >= i64::from(content_h);
         crate::utils::trace_log::trace(&format!(
             "bottom_probe conv={conv_key} scroll_y={scroll_y} content_h={content_h} view_h={view_h} entered={entered} at_bottom={at_bottom}",
         ));
@@ -199,5 +201,17 @@ mod tests {
         let (mut tree, root, _) = harness_conv(10, u64::MAX);
         relayout(&mut tree);
         assert_eq!(tree.get(root).unwrap().scroll_y, 10 * ROW_H - VIEW_H, "合并流首帧也应钉到底部");
+    }
+
+    /// 回归：探针自己会把 `scroll_y` 设成 `i32::MAX` 交给 `arrange_scroll` 钳制；
+    /// 若该值尚未钳制就又跑了一趟 `on_update`（如同一帧多轮响应式广播），
+    /// 原先 `scroll_y + view_h` 会 i32 溢出 panic。
+    #[test]
+    fn unclamped_max_scroll_y_does_not_overflow() {
+        let (mut tree, root, _) = harness(10);
+        relayout(&mut tree);
+        tree.set_scroll_y(root, i32::MAX);
+        relayout(&mut tree);
+        assert_eq!(tree.get(root).unwrap().scroll_y, 10 * ROW_H - VIEW_H, "仍应钉到底部");
     }
 }
