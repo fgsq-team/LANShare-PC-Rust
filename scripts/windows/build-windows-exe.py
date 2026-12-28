@@ -154,6 +154,8 @@ def chinese_language_file(iscc: str) -> str | None:
 def write_iss(path: Path, *, version: str, source_exe: Path, output_base: str, language: str | None) -> None:
     # 清单里除版本号与路径外没有动态内容，所以每次由脚本现写、不落仓库——手改的一份一旦和脚本
     # 走岔，下个版本就静默用回旧的那份。
+    # Inno 的 VersionInfoVersion 只收四段数字，开发版 `2.2.2-dev` 要先截掉预发布后缀。
+    numeric = version.split("-", 1)[0].split("+", 1)[0]
     languages = ""
     if language:
         languages = f'\n[Languages]\nName: "chinesesimplified"; MessagesFile: "compiler:{language}"\n'
@@ -169,8 +171,8 @@ def write_iss(path: Path, *, version: str, source_exe: Path, output_base: str, l
 AppId={{{APP_ID}
 AppName={{#MyAppName}}
 AppVersion={{#MyAppVersion}}
-; 版本资源要四段数字，semver 只有三段，补一位修订号。
-VersionInfoVersion={version}.0
+; 版本资源要四段数字，semver 只有三段，补一位修订号；-dev 后缀已截掉。
+VersionInfoVersion={numeric}.0
 VersionInfoDescription={{#MyAppName}} 安装程序
 DefaultDirName={{autopf}}\\{{#MyAppName}}
 DefaultGroupName={{#MyAppName}}
@@ -233,7 +235,8 @@ def main() -> int:
     DIST.mkdir(exist_ok=True)
 
     # 一、免安装版：就是 cargo 那颗 exe 本身（图标由 build.rs 嵌好，没有伴生 DLL），改名好认版本。
-    portable = DIST / f"LANShare-RS-{version}-windows-{arch}.exe"
+    # 文件名带上九位 version-code：GitHub 更新源靠它比对新旧，见 GITHUB_RELEASE.md。
+    portable = DIST / f"LANShare-RS-{version}_{version_code}-windows-{arch}.exe"
     shutil.copyfile(binary, portable)
     print(f"已生成 {portable}")
 
@@ -248,7 +251,7 @@ def main() -> int:
     if language is None:
         print("这份 Inno Setup 没带简体中文语言包，安装向导会是英文界面。", file=sys.stderr)
 
-    setup_base = f"LANShare-RS-{version}-windows-{arch}-setup"
+    setup_base = f"LANShare-RS-{version}_{version_code}-windows-{arch}-setup"
     with tempfile.TemporaryDirectory(prefix="lanshare-inno-") as work:
         iss = Path(work) / "LANShare-RS.iss"
         write_iss(iss, version=version, source_exe=binary, output_base=setup_base, language=language)

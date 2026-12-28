@@ -753,6 +753,11 @@ fn settings_body(ui: &Ui, tx: &Sender<Msg>) -> Element {
                     Element::checkbox("保存聊天记录", ui.f_save_message).width_match(),
                     caption("收进系统托盘要重启程序才生效：托盘图标与关窗行为在启动时就定下了。开机自启挂在当前用户的启动项里，换安装位置后重新保存一次才会跟到新路径。")
                         .width_match(),
+                    section("更新渠道"),
+                    // 两档顺序与安卓设置页 `update_channel_*` 一一对应（0/1），保存后立即按新渠道检查一次。
+                    Element::segmented(vec!["官方渠道", "GitHub 开发版"], ui.f_update_channel).width_match(),
+                    caption("正式版从官方服务器检查；开发版从 GitHub 的发布列表检查，只认安装包文件名里的版本号。")
+                        .width_match(),
                 ]),
             ),
             (
@@ -916,9 +921,9 @@ const QQ_GROUP_URL: &str = "https://qm.qq.com/cgi-bin/qm/qr?k=J1R2CxT5897sZbGKAk
 /// 本仓库主页。
 const GITHUB_URL: &str = "https://github.com/fgsq-team/LANShare-PC-Rust";
 
-// 检查更新走真接口：`GET http://lanshares.com/get_version`，参数 `type=release_windows_rust`、
-// `versionCode=<数值码>`、`versionName=<名>`，请求与判定都在 `utils::update` 里。服务端已经给
-// 这条线开了那一行、数值码的编排也对得上，所以这里不再凑一个假地址。
+// 检查更新按设置页选的渠道走：官方 `GET http://lanshares.com/get_version`（type=release_windows_rust）
+// 或 GitHub `api.github.com/repos/fgsq-team/LANShare-PC-Rust/releases`，两边都只认九位 versionCode；
+// 请求与判定都在 `utils::update` 里，与安卓 UpdateSource / AppUpdater 对齐。
 
 /// 版本号那一行。原版是 `"V" + LANSHARE_VERSION_NAME` 那个另写的常量，这里直接取包版本，
 /// 只留 `Cargo.toml` 一处真值（exe 的版本资源也是它）。

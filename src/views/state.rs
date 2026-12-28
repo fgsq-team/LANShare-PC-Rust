@@ -40,6 +40,8 @@ pub enum MenuAction {
     Open,
     /// 在文件管理器里打开所在位置（原版「在文件夹打开」）。
     OpenPath,
+    /// 把本机文件/文件夹路径写进剪贴板，供 Ctrl+V 粘贴出原文件。
+    CopyFile,
     /// 把气泡的展示文本写进剪贴板（原版「复制文本」）。
     CopyText,
     /// 弹出可选中文本的对话框（原版「自由复制文本」）。
@@ -75,6 +77,7 @@ impl MenuAction {
             Self::Resend => "发送",
             Self::Open => "打开",
             Self::OpenPath => "在文件夹打开",
+            Self::CopyFile => "复制文件",
             Self::CopyText => "复制文本",
             Self::FreeCopyText => "自由复制文本",
             Self::Delete => "删除",
@@ -98,7 +101,7 @@ impl MenuAction {
             Self::Resend => "refresh",
             Self::Open => "open_in_new",
             Self::OpenPath => "folder",
-            Self::CopyText | Self::FreeCopyText => "content_copy",
+            Self::CopyFile | Self::CopyText | Self::FreeCopyText => "content_copy",
             Self::Delete => "delete",
             Self::DeleteFile => "delete",
             Self::MarkRead => "done",
@@ -343,7 +346,7 @@ impl Bubble {
         let mine = message.side == Side::Mine;
         let file = message.file();
         // 菜单项与顺序对齐原版 `on_chatListWidget_customContextMenuRequested`：
-        // 打开 / 在文件夹打开（仅传完的文件）→ 发送（文件消息都可，收到的回传也行）→
+        // 打开 / 在文件夹打开 / 复制文件（仅传完的文件，含图片）→ 发送（文件消息都可，收到的回传也行）→
         // 复制文本 / 自由复制文本 → 删除。进行中的传输额外给「取消传输」顶在最前。
         let actions = match file {
             Some(element) => {
@@ -354,6 +357,7 @@ impl Bubble {
                     if element.completed && !element.path.as_os_str().is_empty() {
                         list.push(MenuAction::Open);
                         list.push(MenuAction::OpenPath);
+                        list.push(MenuAction::CopyFile);
                     }
                     list.push(MenuAction::Resend);
                 }
@@ -673,6 +677,8 @@ pub struct Ui {
     /// 开机自启开关（原版 `auto_start`）。落点是当前用户的启动项，不是全局，
     /// 所以不需要管理员权限；挂载时机在保存设置那一刻，见 `utils::autostart`。
     pub f_autostart: Signal<bool>,
+    /// 更新渠道（0=官方渠道，1=GitHub 开发版），与安卓设置页「更新渠道」两档一致。
+    pub f_update_channel: Signal<usize>,
     pub f_theme: Signal<usize>,
     /// 当前配色档案。气泡里那些按档烘进去的定色不随 `ThemeHandle` 走，主题一换
     /// 就必须整棵重烘，所以把它也做成信号，交给根节点 `host_signal` 重建。
@@ -775,6 +781,7 @@ impl Ui {
             f_hide_on_close: signal(true),
             f_context_menu: signal(true),
             f_autostart: signal(false),
+            f_update_channel: signal(0),
             f_theme: signal(0usize),
             skin: signal(app.skin()),
         };
@@ -1047,6 +1054,7 @@ impl Ui {
         put(self.f_hide_on_close, config.hide_on_close);
         put(self.f_context_menu, config.context_menu);
         put(self.f_autostart, config.autostart);
+        put(self.f_update_channel, config.update_channel.clamp(0, 1) as usize);
         put(self.f_theme, ThemePref::from_theme(&config.theme).index());
         self.sync_trust();
     }
@@ -1090,6 +1098,7 @@ impl Ui {
         config.hide_on_close = self.f_hide_on_close.get();
         config.context_menu = self.f_context_menu.get();
         config.autostart = self.f_autostart.get();
+        config.update_channel = crate::lanshare::config::normalize_update_channel(self.f_update_channel.get() as i32);
         config.web_service = self.f_web_service.get();
         config.open_web_service = self.f_open_web_service.get();
         config.discovery_mode = crate::lanshare::config::normalize_discovery_mode(self.f_discovery_mode.get() as i32);
@@ -1135,10 +1144,11 @@ mod tests {
     }
 
     /// 菜单项与顺序对齐 C++ 版 `on_chatListWidget_customContextMenuRequested`：
-    /// 打开/在文件夹打开（仅传完且有路径）→ 发送 → 复制文本/自由复制文本 → 删除；
+    /// 打开/在文件夹打开/复制文件（仅传完且有路径）→ 发送 → 复制文本/自由复制文本 → 删除；
     /// 进行中的传输用「取消传输」顶替打开与发送。
     ///
-    /// 比 C++ 版多的「删除文件」排在「删除」之后，只在本机确有可删的那一份时出现。
+    /// 比 C++ 版多的「复制文件」与「删除文件」：前者排在「在文件夹打开」之后，只在本机有
+    /// 落盘路径时给；后者排在「删除」之后，只在本机确有可删的那一份时出现。
     #[test]
     fn bubble_menu_matches_cpp_version() {
         let text = Bubble::of(&model::Message::text(Side::Peer, "你好", 0, false), "peer", 0);
@@ -1151,6 +1161,7 @@ mod tests {
             vec![
                 MenuAction::Open,
                 MenuAction::OpenPath,
+                MenuAction::CopyFile,
                 MenuAction::Resend,
                 MenuAction::CopyText,
                 MenuAction::FreeCopyText,
@@ -1186,5 +1197,30 @@ mod tests {
         recv_dir.file_mut().unwrap().is_dir = true;
         let bubble = Bubble::of(&recv_dir, "peer", 0);
         assert!(bubble.actions.contains(&MenuAction::DeleteFile), "收来的文件夹给删除文件: {:?}", bubble.actions);
+    }
+
+    /// 图片气泡与文件气泡共用动作表：传完且有落盘路径时同样给「复制文件」。
+    #[test]
+    fn image_bubble_has_copy_file_action() {
+        let mut image = file_message(true, Status::Finished, "C:/LANShare/照片.png");
+        let element = image.file_mut().unwrap();
+        element.name = "照片.png".to_owned();
+        let element = element.clone();
+        image.content = model::Content::Image(element);
+        let bubble = Bubble::of(&image, "peer", 0);
+        assert!(matches!(bubble.shape, Shape::Image(_)));
+        assert_eq!(
+            bubble.actions,
+            vec![
+                MenuAction::Open,
+                MenuAction::OpenPath,
+                MenuAction::CopyFile,
+                MenuAction::Resend,
+                MenuAction::CopyText,
+                MenuAction::FreeCopyText,
+                MenuAction::Delete,
+                MenuAction::DeleteFile
+            ]
+        );
     }
 }

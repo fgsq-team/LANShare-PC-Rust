@@ -37,6 +37,11 @@ impl ChatApp {
         // 「已拒过哪一版」从引擎里的现行配置读，不读 `self.settings`：那份是设置对话框
         // 正被编辑的草稿，可能还没落盘。
         let skipped = self.engine.config().force_version;
+        if !report.has_code {
+            // GitHub 侧有发布但文件名里没标版本号（或一条发布都没有）：只认 versionCode 比大小，
+            // 取不到就不比、也不假装比过，与安卓 ST_NO_CODE / ST_NO_RELEASE 一样按「已是最新版」收场。
+            return if manual { Verdict::Latest } else { Verdict::Silent };
+        }
         match update::decide(&report, update::VERSION_CODE, skipped, manual) {
             Some(prompt) => {
                 self.update = Some(prompt);
@@ -98,12 +103,11 @@ mod tests {
     fn newer(code: i64) -> Report {
         Report {
             version_code: code,
+            has_code: true,
             version: "2.1".to_owned(),
             file_url: "http://a/b.zip".to_owned(),
             content: "修了些问题".to_owned(),
-            force: false,
-            force_min: 0,
-            deleted: false,
+            ..Default::default()
         }
     }
 

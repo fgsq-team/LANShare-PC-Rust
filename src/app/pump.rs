@@ -91,13 +91,15 @@ impl Pump {
     }
 
     /// 后台查一次更新，回包走 `Msg::UpdateReport`。和上面那条同个理由：`update::query()`
-    /// 是手写 HTTP over `TcpStream`，建连加读完能占上几秒，放 UI 线程上就是直接冻住窗口。
+    /// 要同步出网（官方走手写 HTTP，GitHub 走 WinHTTP），建连加读完能占上几秒，放 UI 线程上就是冻住窗口。
     /// `manual` 跟着结果一起回去：判定要拿它决定说不说话，而从发出到回包中间可能已经
     /// 处理过一堆事件，不能去读那时的界面状态。
     pub(super) fn spawn_update_check(&self, manual: bool) {
+        // 从引擎的现行配置取渠道，不读设置对话框里尚未保存的草稿
+        let channel = self.state.borrow().engine().config().update_channel;
         let tx = self.sender();
         std::thread::spawn(move || {
-            let result = crate::utils::update::query();
+            let result = crate::utils::update::query(channel);
             let _ = tx.send(Msg::UpdateReport { result: Box::new(result), manual });
         });
     }

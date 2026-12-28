@@ -32,6 +32,15 @@ pub fn normalize_discovery_mode(mode: i32) -> i32 {
     if matches!(mode, DISCOVERY_UDP | DISCOVERY_MDNS | DISCOVERY_HYBRID) { mode } else { DISCOVERY_HYBRID }
 }
 
+/// 更新渠道只认官方（0）与 GitHub 开发版（1），坏值回落到官方。
+pub fn normalize_update_channel(channel: i32) -> i32 {
+    if channel == crate::utils::update::CHANNEL_GITHUB {
+        crate::utils::update::CHANNEL_GITHUB
+    } else {
+        crate::utils::update::CHANNEL_OFFICIAL
+    }
+}
+
 /// 该模式下要不要跑 UDP 通道。
 pub fn discovery_uses_udp(mode: i32) -> bool {
     matches!(normalize_discovery_mode(mode), DISCOVERY_UDP | DISCOVERY_HYBRID)
@@ -119,6 +128,9 @@ pub struct Config {
     /// 当前用户登录时自动启动（原版 ini 键名 `auto_start`，默认关）。
     /// 存的是用户意图，真正挂到系统上是保存那一刻的事，见 `utils::autostart`。
     pub autostart: bool,
+    /// 更新渠道（ini 键名 `update_channel`，与安卓 `PreConfig.UPDATE_CHANNEL` 一致）：
+    /// `0` = 官方服务器，`1` = GitHub 开发版。默认官方。
+    pub update_channel: i32,
 }
 
 impl Default for Config {
@@ -148,6 +160,7 @@ impl Default for Config {
             force_version: -1,
             context_menu: true,
             autostart: false,
+            update_channel: crate::utils::update::CHANNEL_OFFICIAL,
         }
     }
 }
@@ -300,6 +313,9 @@ impl Config {
         config.force_version = get("force_version").and_then(|value| value.parse().ok()).unwrap_or(defaults.force_version);
         config.context_menu = read_bool(get("contextMenu"), true);
         config.autostart = read_bool(get("auto_start"), false);
+        config.update_channel = normalize_update_channel(
+            get("update_channel").and_then(|value| value.trim().parse().ok()).unwrap_or(defaults.update_channel),
+        );
         config.theme = get("theme").unwrap_or_default();
         config.font_family = get("font_family").filter(|value| !value.is_empty()).unwrap_or(defaults.font_family);
         config.font_size = get("font_size").and_then(|value| value.parse().ok()).unwrap_or(defaults.font_size);
@@ -333,6 +349,7 @@ impl Config {
         out.push_str(&format!("force_version={}\n", self.force_version));
         out.push_str(&format!("contextMenu={}\n", bool_text(self.context_menu)));
         out.push_str(&format!("auto_start={}\n", bool_text(self.autostart)));
+        out.push_str(&format!("update_channel={}\n", normalize_update_channel(self.update_channel)));
         out.push_str(&format!("theme={}\n", self.theme));
         out.push_str(&format!("font_family={}\n", self.font_family));
         out.push_str(&format!("font_size={}\n", self.font_size));
@@ -465,6 +482,7 @@ mod tests {
         config.use_internal_image_preview = false;
         config.force_version = 2612001;
         config.autostart = true;
+        config.update_channel = crate::utils::update::CHANNEL_GITHUB;
         let text = config.render();
         assert!(text.starts_with("[General]\n"), "{text}");
         let back = Config::parse(&text);

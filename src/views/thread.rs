@@ -324,6 +324,13 @@ fn text_body(text: &str, skin: Skin, mine: bool) -> Element {
         .copy_menu(false)
 }
 
+/// 文件卡片信息列能占的最大宽度：卡片上限 350 减去左右内衬 24、图标 52 与间距 12。
+///
+/// windui 横向 Linear 在测量 Wrap 子节点时传的是整行 avail_w（326），不扣兄弟图标与间距；
+/// 信息列不显式限宽，长文件名就会按 326 排版、又叠在图标右侧，顶出气泡边界。
+const FILE_INFO_MAX_WIDTH: i32 =
+    theme::FILE_CARD_MAX_WIDTH - 10 - 2 * theme::FILE_PAD_X - theme::FILE_ICON - theme::FILE_GAP;
+
 /// 文件（文件夹）形态：白底图块 + 名称/大小/进度/状态胶囊。
 ///
 /// 尺寸抄 `FileBubble`：外层气泡还有一圈 5 的内衬，所以这里的上下限各自减去 10，
@@ -331,7 +338,9 @@ fn text_body(text: &str, skin: Skin, mine: bool) -> Element {
 fn file_body(card: &FileCard, skin: Skin, mine: bool) -> Element {
     // 信息列不 `weight`：原版卡片的宽度是「内容决定、上下限 240~360」，
     // 挂上权重就变成「总是撑到上限」，一句短文件名也能占满一排。
+    // 但必须给上界，否则长文件名会按整行宽排版后顶出气泡。
     let mut info = Element::col()
+        .max_width(FILE_INFO_MAX_WIDTH)
         .spacing(theme::FILE_INFO_SPACING)
         .child(
             Element::label(card.name.clone())
@@ -339,8 +348,11 @@ fn file_body(card: &FileCard, skin: Skin, mine: bool) -> Element {
                 .font_weight(600)
                 .fg(skin.bubble_text(mine))
                 .line_height(1.35)
-                .max_lines(2)
-                .truncate(Truncate::End),
+                // 文件名用单行中间省略：保住开头与结尾扩展名，气泡高度也不会被长名字撑乱。
+                // windui 的多行 max_lines 只裁高度、不拼省略号，换行反而会静默截断。
+                .max_lines(1)
+                .truncate(Truncate::Middle)
+                .tooltip(card.name.clone()),
         )
         .child(
             Element::label(card.size.clone())
@@ -428,4 +440,76 @@ fn empty_state(ui: &Ui, skin: Skin) -> Element {
         )
         .child(caption("可拖拽文件或文件夹发送"))
         .child(Element::flex_spacer())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windui::core::{NodeId, Tree};
+    use windui::text::LineAwareTextEngine;
+
+    fn find_label(tree: &Tree, id: NodeId, text: &str) -> Option<NodeId> {
+        let node = tree.get(id)?;
+        if node.widget.display_text().as_deref() == Some(text) {
+            return Some(id);
+        }
+        for &child in &node.children {
+            if let Some(hit) = find_label(tree, child, text) {
+                return Some(hit);
+            }
+        }
+        None
+    }
+
+    /// 返回 (树, 气泡卡片节点)。根行提供 500 宽但用 at_most 传给孩子，
+    /// 与真实 bubble_row 里 column(max_width 500) → bubble_card 的约束一致。
+    fn layout_file_card(name: &str) -> (Tree, NodeId) {
+        let card = FileCard {
+            name: name.to_owned(),
+            size: "1.2 GB".to_owned(),
+            is_dir: false,
+            progress: 0.0,
+            show_bar: false,
+            chip: None,
+        };
+        // 与 bubble_card 的 Shape::File 一致：外层 5 内衬包着 file_body。
+        let bubble = Element::col().padding(5).child(file_body(&card, Skin::LIGHT, false));
+        let el = Element::row().width(500).height(120).cross(Align::Start).child(bubble);
+        let mut tree = Tree::new();
+        let root = el.build(&mut tree);
+        tree.root = Some(root);
+        tree.layout_root(Size::new(500, 120), &mut LineAwareTextEngine);
+        let card_id = tree.get(root).unwrap().children[0];
+        (tree, card_id)
+    }
+
+    #[test]
+    fn long_file_name_stays_inside_bubble_and_single_line() {
+        let name = "这是一个非常非常非常长的文件名_2026年度项目汇总与归档备份_最终修订版_v12.zip";
+        let (tree, card_id) = layout_file_card(name);
+        let label = find_label(&tree, card_id, name).expect("文件名标签应存在");
+        let card = tree.abs_bounds(card_id);
+        let text = tree.abs_bounds(label);
+        assert!(
+            text.x + text.w <= card.x + card.w,
+            "长文件名不应顶出气泡右边界：text={text:?} card={card:?}"
+        );
+        assert!(text.h <= 28, "文件名只占一行：{text:?}");
+        assert_eq!(
+            tree.get(label).unwrap().tooltip.as_ref().map(|t| t.resolve().into_owned()),
+            Some(name.to_owned()),
+            "文件名标签应带完整名称的悬停提示"
+        );
+    }
+
+    #[test]
+    fn short_file_name_keeps_compact_card() {
+        let name = "报告.zip";
+        let (tree, card_id) = layout_file_card(name);
+        let card = tree.abs_bounds(card_id);
+        assert!(
+            card.w < theme::FILE_CARD_MAX_WIDTH,
+            "短文件名卡片不应撑到上限：{card:?}"
+        );
+    }
 }

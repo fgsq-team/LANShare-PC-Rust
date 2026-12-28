@@ -1,4 +1,4 @@
-//! 系统剪贴板：把文本/位图写进去，也把文件列表与位图读出来。
+//! 系统剪贴板：把文本/位图/文件列表写进去，也把文件列表与位图读出来。
 //!
 //! 文本写在 Windows 上也归这里（[`set_text`]）：windui 的 `EventCtx::clipboard_set`
 //! 只试一次 `OpenClipboard`，失败静默，而气泡的 Ctrl+C 正是走它。控件树里的那一份
@@ -32,7 +32,7 @@ pub enum Error {
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::Unsupported => f.write_str("该平台暂不支持复制图片"),
+            Self::Unsupported => f.write_str("该平台暂不支持复制到剪贴板"),
             // 写侧与读侧共用一个 `Failed`：带着 stage 说清是哪一步，别把读失败也念成「复制」。
             Self::Failed { stage, message } => write!(f, "剪贴板操作失败（{stage}）：{message}"),
         }
@@ -71,6 +71,24 @@ pub fn set_text(text: &str) -> Result<(), Error> {
     #[cfg(not(windows))]
     {
         let _ = text;
+        Err(Error::Unsupported)
+    }
+}
+
+/// 把本机文件/文件夹路径列表写进剪贴板（`CF_HDROP`），供资源管理器、聊天窗口等
+/// Ctrl+V 粘贴出原文件。
+///
+/// 与 [`set_text`] 共用带重试的 `OpenClipboard` 和「成功后不 `GlobalFree`」的约定；
+/// 读侧 [`read_files`] 早已走 `CF_HDROP`，写侧补上后「复制文件 → Ctrl+V 发文件」
+/// 在同一应用内也能闭环。
+pub fn set_files(paths: &[PathBuf]) -> Result<(), Error> {
+    #[cfg(windows)]
+    {
+        win32_set_files(paths)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = paths;
         Err(Error::Unsupported)
     }
 }
@@ -344,6 +362,27 @@ fn clip_stamp() -> String {
 #[cfg(windows)]
 const DROPFILES_SIZE: usize = 20;
 
+/// 按 `CF_HDROP` 规范拼出剪贴板字节：20 字节头 + UTF-16LE 路径表，
+/// 每条路径以 NUL 结尾，整张表再以额外一个 NUL 收尾。
+///
+/// 纯字节函数：不碰 Win32，测试拿合成路径就能与 [`parse_drop_files`] 对拍。
+#[cfg(windows)]
+fn build_drop_files(paths: &[PathBuf]) -> Vec<u8> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let mut buffer = vec![0u8; DROPFILES_SIZE];
+    buffer[0..4].copy_from_slice(&(DROPFILES_SIZE as u32).to_le_bytes()); // pFiles
+    buffer[16..20].copy_from_slice(&1u32.to_le_bytes()); // fWide = 1（UTF-16）
+    for path in paths {
+        for unit in path.as_os_str().encode_wide() {
+            buffer.extend_from_slice(&unit.to_le_bytes());
+        }
+        buffer.extend_from_slice(&0u16.to_le_bytes());
+    }
+    buffer.extend_from_slice(&0u16.to_le_bytes());
+    buffer
+}
+
 /// 手解 `CF_HDROP` 的内容：`pFiles` 是路径表在本块里的字节偏移，`fWide` 非 0 表示
 /// 路径是宽字符。路径表以空串（一个 NUL 或一个全 0 的宽字符）收尾。
 ///
@@ -401,6 +440,67 @@ fn win32_read_files() -> Vec<PathBuf> {
     match clipboard_bytes(CF_HDROP.0 as u32) {
         Some(bytes) => existing_unique(parse_drop_files(&bytes)),
         None => Vec::new(),
+    }
+}
+
+/// Windows：`CF_HDROP` 的内容必须放在 `GMEM_MOVEABLE` 全局内存里，由
+/// `SetClipboardData` 接管所有权；成功后绝不再 `GlobalFree`，失败才回收。
+#[cfg(windows)]
+fn win32_set_files(paths: &[PathBuf]) -> Result<(), Error> {
+    use windows::Win32::Foundation::{
+        GetLastError, GlobalFree, SetLastError, ERROR_NOT_LOCKED, ERROR_SUCCESS, HANDLE,
+    };
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows::Win32::System::Ole::CF_HDROP;
+
+    if paths.is_empty() {
+        return Err(Error::Failed { stage: "文件列表", message: "没有可复制的文件".to_owned() });
+    }
+    let bytes = build_drop_files(paths);
+    let failed = |stage: &'static str| Error::Failed {
+        stage,
+        message: windows::core::Error::from_thread().to_string(),
+    };
+
+    let memory = match unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) } {
+        Ok(memory) => memory,
+        Err(_) => return Err(failed("GlobalAlloc")),
+    };
+    unsafe {
+        let data = GlobalLock(memory) as *mut u8;
+        if data.is_null() {
+            let _ = GlobalFree(Some(memory));
+            return Err(failed("GlobalLock"));
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
+        // `GlobalUnlock` 的返回值不能直接当败判据：锁计数减到 0 时按文档返回 0，
+        // 真失败只看错误码是否为 NO_ERROR / ERROR_NOT_LOCKED（同 `win32_set_text`）。
+        SetLastError(ERROR_SUCCESS);
+        if GlobalUnlock(memory).is_err() {
+            let code = GetLastError();
+            if code != ERROR_SUCCESS && code != ERROR_NOT_LOCKED {
+                let _ = GlobalFree(Some(memory));
+                return Err(failed("GlobalUnlock"));
+            }
+        }
+
+        if !open_clipboard_retry() {
+            let _ = GlobalFree(Some(memory));
+            return Err(failed("OpenClipboard"));
+        }
+        let _ = EmptyClipboard();
+        let delivered = SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(memory.0)));
+        let _ = CloseClipboard();
+        match delivered {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                let _ = GlobalFree(Some(memory));
+                Err(Error::Failed { stage: "SetClipboardData", message: error.to_string() })
+            }
+        }
     }
 }
 
@@ -806,6 +906,30 @@ mod tests {
 
         let kept = existing_unique(parsed);
         assert_eq!(kept, vec![PathBuf::from(&existing)], "不存在的丢掉、重复的只留第一条");
+    }
+
+    /// 写侧拼出的 `CF_HDROP` 能被读侧原样解回：含中文、空格与多条路径。
+    #[test]
+    fn build_drop_files_roundtrips_through_parse_drop_files() {
+        let paths = vec![
+            PathBuf::from(r"C:\Users\16508\Desktop\项目 汇总.zip"),
+            PathBuf::from(r"D:\LANShare\图片 01.png"),
+        ];
+        let buffer = build_drop_files(&paths);
+        assert_eq!(parse_drop_files(&buffer), paths);
+    }
+
+    /// 端到端：真把一条路径写进系统剪贴板再读回来。
+    ///
+    /// `#[ignore]`：会覆盖用户真实的剪贴板，只在排查「复制文件」时手动跑一次。
+    #[test]
+    #[ignore = "会写用户真实的剪贴板"]
+    fn a_file_path_reaches_the_clipboard() {
+        let path = std::env::temp_dir().join("lanshare-clipboard-probe.txt");
+        std::fs::write(&path, b"probe").expect("写临时文件失败");
+        set_files(&[path.clone()]).expect("写剪贴板失败");
+        assert_eq!(read_files(), vec![path.clone()]);
+        let _ = std::fs::remove_file(path);
     }
 
     /// 24 位 DIB：每行按 4 字节对齐，`biHeight` 为正要上下翻转，通道 BGR → RGBA。

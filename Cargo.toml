@@ -1,6 +1,6 @@
 [package]
 name = "LANShare-RS"
-version = "2.2.1"
+version = "2.2.2-dev"
 edition = "2024"
 
 # 库名得给一个：包名里的 `-` 会被 Cargo 换成 `_`，得到的 crate 名 `LANShare_RS`
@@ -15,16 +15,16 @@ name = "lanshare_rs"
 # `[package.metadata]` 是 Cargo 明确留给项目自定义的区，它自己不看也不校验，也就传不进 `env!`，
 # 得由 build.rs 读出来注入 `LANSHARE_VERSION_CODE`，代码那头见 `utils::update::VERSION_CODE`。
 #
-# 编排是**前四位 `YYMM` + 末三位流水**，和原版 `LANSHARE_VERSION`（2601008）、安卓 `versionCode`
-# （2601009）同一套，**不能从上面那串 semver 换算**：换算出来只剩 2000000，跟服务端
-# `release_windows_rust` 那一行的 2601008 一比就成了「每次启动都提示有新版」。发 Rust 版时记得请
-# 服务端把那一行的 `versionCode` 填成大于这里的数，否则用户永远等不到提示。
+# 编排与安卓 `versionCode` 完全一致：**首位 `1` + 六位 `YYMMDD` + 两位当日构建序号**（九位，
+# 如 2026-12-28 首版 `126122801`），见 `app/build.gradle`。发版时把同样的九位码写进 GitHub
+# 安装包文件名尾段（如 `LANShare-RS-2.2.2-dev_126122801.zip`），GitHub 更新源靠它比对新旧；
+# 官方渠道则读服务端 `release_windows_rust` 行的 `versionCode`，两处必须同步推进。
 #
 # 只认一种写法：表名、键名一处都不能改，值必须是纯数字（加引号、后面再跟 `#` 注释都认）。
 # 找不到或格式不对时 build.rs 直接让构建失败，不静默退回默认值——那种现象只是界面上
 # 「永远没更新」，不看二进制里的数根本查不出来。
 [package.metadata.lanshare]
-version-code = 2612026
+version-code = 126122801
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -74,6 +74,8 @@ windows = { version = "0.62", features = [
     "Win32_UI_Input_Pointer",
     "Win32_NetworkManagement_IpHelper",
     "Win32_Networking_WinSock",
+    # GitHub 开发版更新源走系统 WinHTTP 访问 HTTPS API，零新增依赖。
+    "Win32_Networking_WinHttp",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
     "Win32_System_Ole",

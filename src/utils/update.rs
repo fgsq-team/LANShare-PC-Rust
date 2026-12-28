@@ -1,15 +1,16 @@
-//! 更新检测：查版本服务器上属于 Rust 线的那一行，纯阻塞 + 纯函数，不认识界面。
+//! 更新检测：官方服务器与 GitHub 开发版两条渠道，与安卓 `update/UpdateSource.java` 对齐。
 //!
-//! 协议与原版 `UpdateChecker` 逐字对齐：`GET /get_version?type=<通道>&versionCode=<数值码>
-//! &versionName=<名>`，回一段 JSON，用到的字段是 `versionCode` / `version` / `fileUrl` /
-//! `updateContent` / `isForceUpdate` / `forceUpdateMinVersion`。服务端已经给这条线开了
-//! `release_windows_rust` 那一行，所以通道名与数值码的编排都必须和那一行对齐——对不上不会
-//! 报错，只会「每次启动都提示有新版」或「永远提示没更新」。
+//! 两条渠道返回的字段不同，统一折算成一份 [`Report`]，界面只管展示：
+//! - 官方（`CHANNEL_OFFICIAL`）：`GET /get_version?type=release_windows_rust&versionCode=<九位码>
+//!   &versionName=<名>`，JSON 里直接给 `versionCode`，`updateContent` 是整页 HTML，先折成纯文本
+//!   （[`html_to_text`]）；
+//! - GitHub 开发版（`CHANNEL_GITHUB`）：查 `fgsq-team/LANShare-PC-Rust` 的 Release 列表，
+//!   安装包文件名末尾带同样的九位 `versionCode`（如 `LANShare-RS-2.2.2-dev_126122801.zip`），
+//!   从文件名取码、取最大的那个，正文用 Release body。
 //!
-//! 与原版两处不同，判据一条没改：
-//! - `updateContent` 在服务端存的是整页 HTML（原版丢给 `QMessageBox`，Qt 认 HTML 顺带排了版）。
-//!   windui 没有 HTML 引擎，这里先折成纯文本（[`html_to_text`]）。
-//! - 结果走程序自己的遮罩面板与轻提示，不再起系统模态框。
+//! 判定与安卓一致：只认 `versionCode` 比大小，取不到就不比、也不假装比过；官方的强更要同时
+//! 满足 `isForceUpdate` 与 `localCode < forceUpdateMinVersion`；「不更新」记下远端码，自动检测
+//! 跳过、手动检测无视。GitHub 匿名接口限流单独报错，不混进「已是最新」。
 //!
 //! 整条路径都要出网且完全阻塞，绝不能放在 UI 线程上：调用方把它丢后台线程，结果再发回界面
 //! （见 `app::pump::Pump::spawn_update_check`）。
@@ -31,14 +32,30 @@ const TIMEOUT: Duration = Duration::from_secs(6);
 /// 响应体量级只有 1~2 KB，多给一档上限：坏服务回吐超大 body 时不至于把内存吃穿。
 const MAX_BODY: usize = 4 << 20;
 
-/// 本程序的数值版本号，对应原版 `LANSHARE_VERSION`（2601008）与安卓 `versionCode`（2601009）：
-/// **前四位 `YYMM` + 末三位流水**，发一版往前推一位。
+/// 更新渠道：官方服务器 `lanshares.com/get_version`（与安卓 `CHANNEL_OFFICIAL` 一致）。
+pub const CHANNEL_OFFICIAL: i32 = 0;
+/// 更新渠道：GitHub 开发版 `fgsq-team/LANShare-PC-Rust` 的 Release（与安卓 `CHANNEL_GITHUB` 一致）。
+pub const CHANNEL_GITHUB: i32 = 1;
+
+/// 渠道显示名，设置页「更新渠道」分段控件与安卓 `update_channel_*` 文案逐字一致。
+pub fn channel_label(channel: i32) -> &'static str {
+    if channel == CHANNEL_GITHUB { "GitHub 开发版" } else { "官方渠道" }
+}
+
+/// GitHub 开发版所在仓库。
+pub const GITHUB_REPO: &str = "fgsq-team/LANShare-PC-Rust";
+/// Release 列表接口。不能用 `/releases/latest`：开发版将来标成 prerelease 时那条路径会 404。
+const GITHUB_API: &str = "https://api.github.com/repos/fgsq-team/LANShare-PC-Rust/releases?per_page=20";
+/// GitHub 走 WinHTTP 的超时，比局域网官方接口宽一档。
+#[cfg(windows)]
+const GITHUB_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// 本程序的数值版本号，与安卓 `versionCode` 完全对齐：**首位 `1` + 六位 `YYMMDD` + 两位当日构建序号**
+/// （九位，如 `126122801`），见 `app/build.gradle`。
 ///
 /// 值不在这里写：它在 `Cargo.toml` 的 `[package.metadata.lanshare] version-code`，由 build.rs
-/// 读出来注成 `LANSHARE_VERSION_CODE`，发版时和那里的 `version` 一起改。之所以另立一个数而不是
-/// 从 `2.0.0-Rust-dev` 换算：原版那两个数（`LANSHARE_VERSION` 与 `LANSHARE_VERSION_NAME`）本来就
-/// 各写各的，服务端那一行填的也是这个编排。要是换成 `主*100万 + 次*1000 + 修订`，本程序只剩
-/// 2000000，跟服务端那一行的 2601008 一比就成了「每次启动都提示有新版」。
+/// 读出来注成 `LANSHARE_VERSION_CODE`，发版时和那里的 `version` 一起改。不能从 semver 换算——
+/// `2.2.2` 换出来的数远小于服务端登记的同日九位码，会变成「每次启动都提示有新版」。
 pub const VERSION_CODE: i64 = digits(env!("LANSHARE_VERSION_CODE"));
 
 /// 编译期把注入的那串数字转成 `i64`：`str::parse` 不是 `const fn`，只能自己按位累加。
@@ -68,12 +85,12 @@ pub fn version_name() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-/// 更新通道，对应原版 `APP_TYPE`。`_rust` 后缀把这条线和 C++ 那套代码隔开，服务端两行各自
-/// 维护，互不干扰。
+/// 官方渠道在版本服务器上的类型名，对应原版 `APP_TYPE`。`_rust` 后缀把这条线和 C++ 那套代码
+/// 隔开，服务端两行各自维护，互不干扰。
 ///
 /// 不学原版按 debug 分叉出 `debug_windows_rust`：那条线没人登记过，`cargo run` 出来的调试版
 /// 去查只会得到「没更新」，看着像这功能坏了。
-pub fn channel() -> &'static str {
+fn official_type() -> &'static str {
     if cfg!(windows) {
         "release_windows_rust"
     } else if cfg!(target_os = "macos") {
@@ -83,24 +100,31 @@ pub fn channel() -> &'static str {
     }
 }
 
-/// 服务端那一行的样子。`content` 已经折成纯文本，`deleted` 那行为 `isdel`。
+/// 两条渠道统一折算后的更新信息。对应安卓 `UpdateInfo`。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Report {
-    /// 服务端登记的数值版本号，和本程序的 [`VERSION_CODE`] 比大小。
+    /// 取自哪条渠道（[`CHANNEL_OFFICIAL`] / [`CHANNEL_GITHUB`]）。
+    pub channel: i32,
+    /// 远端数值版本号；没有可比对的版本号时保持 `-1`，不参与比大小。
     pub version_code: i64,
-    /// 给人看的版本名，进标题「有新版本更新: …」。
+    /// 给人看的版本名，进标题「有新版本更新: …」。官方是 `version`，GitHub 是 `tag_name`。
     pub version: String,
-    /// 下载地址；服务端偶尔写相对路径，见 [`download_url`]。
+    /// 安装包直链；官方偶尔给相对路径，见 [`download_url`]。
     pub file_url: String,
-    /// 更新说明正文（HTML 折出来的纯文本）。
+    /// 更新说明正文（官方 HTML 折成纯文本，GitHub 用 Release body）。
     pub content: String,
-    /// 服务端标的「必须更新」开关。单看它不够，见 [`decide`]。
+    /// 服务端标的「必须更新」开关，GitHub 侧恒为 false。单看它不够，见 [`decide`]。
     pub force: bool,
-    /// 低于这个数值版本才真的强更，对应原版 `forceUpdateMinVersion`。
+    /// 低于这个数值版本才真的强更，对应 `forceUpdateMinVersion`。
     pub force_min: i64,
-    /// 这一行已经下架。原版压根没读 `isdel`，那是它会拿服务器返回的那一行——服务端挑行时
-    /// 已经滤过；我们宁可自己再挡一道。
+    /// 官方这一行已经下架（`isdel = 1`）。
     pub deleted: bool,
+    /// 发布页（GitHub 侧用于没有可比版本号时给用户自己去看）。
+    pub page_url: String,
+    /// 安装包字节数，未知为 `-1`。
+    pub size: i64,
+    /// 远端是否带可比对的版本号：对应安卓 `ST_NO_CODE` / `ST_NO_RELEASE` 之外的 `ST_OK`。
+    pub has_code: bool,
 }
 
 /// 要弹给用户的提示。`code` 留着给「不更新」写进配置，`force` 为真时不给退路。
@@ -114,8 +138,17 @@ pub struct Prompt {
     pub force: bool,
 }
 
-/// 查一次更新。阻塞，只准在后台线程上调；`Err` 里那句直接拼进「检测更新失败：」。
-pub fn query() -> Result<Report, String> {
+/// 按渠道查一次更新。阻塞，只准在后台线程上调；`Err` 里那句直接拼进「检测更新失败：」。
+pub fn query(channel: i32) -> Result<Report, String> {
+    if channel == CHANNEL_GITHUB {
+        github()
+    } else {
+        official()
+    }
+}
+
+/// 官方渠道：版本服务器那一行。
+fn official() -> Result<Report, String> {
     let path = request_path();
     let body = get(path.as_str())?;
     parse(body.as_str())
@@ -124,7 +157,7 @@ pub fn query() -> Result<Report, String> {
 /// 请求路径。拆出来是为了能单测：通道名、参数名、数值码只要有一位写错，服务端就挑不到
 /// 属于这条线的行，而现象只是「没更新」，不看请求串根本查不出来。
 fn request_path() -> String {
-    format!("/get_version?type={}&versionCode={version_code}&versionName={}", channel(), encode(version_name()), version_code = VERSION_CODE)
+    format!("/get_version?type={}&versionCode={version_code}&versionName={}", official_type(), encode(version_name()), version_code = VERSION_CODE)
 }
 
 /// 手写一次 HTTP/1.1 取回：`Connection: close` 读完即断，本项目没有 HTTP client 依赖，
@@ -254,28 +287,308 @@ struct Payload {
 fn parse(body: &str) -> Result<Report, String> {
     let payload: Payload = serde_json::from_str(body.trim()).map_err(|error| format!("响应不是预期的 JSON：{error}"))?;
     Ok(Report {
-        version_code: payload.version_code,
+        channel: CHANNEL_OFFICIAL,
+        version_code: if payload.version_code > 0 { payload.version_code } else { -1 },
+        has_code: payload.version_code > 0,
         version: payload.version,
         file_url: payload.file_url,
         content: html_to_text(&payload.content),
         force: payload.force,
         force_min: payload.force_min,
         deleted: payload.deleted,
+        page_url: String::new(),
+        size: -1,
     })
 }
 
-/// 该不该提示、提示成什么样。逐条对原版 `UpdateChecker::handleReply`：
+/// GitHub Release 列表里我们用到的字段。
+#[derive(Deserialize)]
+struct GhRelease {
+    draft: Option<bool>,
+    tag_name: Option<String>,
+    html_url: Option<String>,
+    body: Option<String>,
+    assets: Option<Vec<GhAsset>>,
+}
+
+#[derive(Deserialize)]
+struct GhAsset {
+    name: String,
+    browser_download_url: String,
+    size: Option<i64>,
+}
+
+/// GitHub 开发版：在发布列表里挑安装包文件名带得出 `versionCode`、且码最大的那个。
+fn github() -> Result<Report, String> {
+    let (status, body) = github_get(GITHUB_API)?;
+    if !(200..300).contains(&status) {
+        if status == 403 && body.to_ascii_lowercase().contains("rate limit") {
+            return Err("GitHub 接口限流（每 IP 每小时 60 次），稍后再试".to_owned());
+        }
+        return Err(format!("GitHub 返回 HTTP {status}"));
+    }
+    let releases: Vec<GhRelease> = serde_json::from_str(body.trim())
+        .map_err(|error| format!("GitHub 返回不是预期的 JSON：{error}"))?;
+    let mut report = Report { channel: CHANNEL_GITHUB, version_code: -1, size: -1, ..Default::default() };
+    pick_github(&mut report, &releases);
+    Ok(report)
+}
+
+/// 纯解析，不碰网络，方便单测：与安卓 `UpdateSource.pickGithub` 同一套选法。
+fn pick_github(report: &mut Report, releases: &[GhRelease]) {
+    let mut best = -1i64;
+    let mut best_url = String::new();
+    let mut best_tag = String::new();
+    let mut best_body = String::new();
+    let mut best_size = -1i64;
+    let mut newest_page = String::new();
+    let mut newest_tag = String::new();
+    let mut newest_body = String::new();
+
+    for release in releases {
+        if release.draft.unwrap_or(false) {
+            continue;
+        }
+        if newest_page.is_empty() {
+            newest_page = release.html_url.clone().unwrap_or_default();
+            newest_tag = release.tag_name.clone().unwrap_or_default();
+            newest_body = release.body.clone().unwrap_or_default();
+        }
+        let Some(assets) = &release.assets else { continue };
+        for asset in assets {
+            let lower = asset.name.to_ascii_lowercase();
+            if !(lower.ends_with(".zip") || lower.ends_with(".exe")) {
+                continue;
+            }
+            let code = parse_asset_version_code(&asset.name);
+            if code > best {
+                best = code;
+                best_url = asset.browser_download_url.clone();
+                best_size = asset.size.unwrap_or(-1);
+                best_tag = release.tag_name.clone().unwrap_or_default();
+                best_body = release.body.clone().unwrap_or_default();
+            }
+        }
+    }
+
+    report.page_url = if newest_page.is_empty() {
+        format!("https://github.com/{GITHUB_REPO}/releases")
+    } else {
+        newest_page
+    };
+    if best > 0 {
+        report.version_code = best;
+        report.has_code = true;
+        report.version = best_tag;
+        report.content = best_body;
+        report.file_url = best_url;
+        report.size = best_size;
+    } else {
+        // 有发布但文件名里没标版本号：不参与比对，按「已是最新版」收场（安卓 ST_NO_CODE）
+        report.version = newest_tag;
+        report.content = newest_body;
+    }
+}
+
+/// 从 GitHub 安装包文件名里取九位 `versionCode`，取不到返回 -1。
+///
+/// 与安卓 `UpdateSource.parseApkVersionCode` 同一原则：**只认文件名里的数字码，不拿 tag 或
+/// 发布时间猜**。PC 资产后缀不同但都含同一段九位码：
+/// `LANShare-RS-2.2.2-dev_126122801.zip` / `LANShare-RS-2.2.2-dev_126122801-setup.exe`。
+/// 按非数字切段，取最后一段 ≥6 位纯数字；`LANShare-RS-v2.2.1-win64.zip` 这类旧命名返回 -1。
+pub fn parse_asset_version_code(name: &str) -> i64 {
+    let lower = name.to_ascii_lowercase();
+    if !(lower.ends_with(".zip") || lower.ends_with(".exe")) {
+        return -1;
+    }
+    let stem = &name[..name.len() - 4];
+    let mut last = None;
+    for segment in stem.split(|ch: char| !ch.is_ascii_digit()) {
+        if segment.len() >= 6 {
+            last = segment.parse::<i64>().ok();
+        }
+    }
+    last.unwrap_or(-1)
+}
+
+/// 拆出 HTTPS 的主机与路径（含查询串），供 WinHTTP 连接使用。
+fn split_https(url: &str) -> Option<(&str, &str)> {
+    let rest = url.strip_prefix("https://")?;
+    let (host, path) = rest.split_once('/')?;
+    Some((host, path))
+}
+
+/// 拉 GitHub API：Windows 上先用系统 WinHTTP（走系统代理、零外部进程），
+/// 失败再回退系统自带的 `curl.exe`（认 `HTTPS_PROXY` 等环境变量代理，Clash 之类终端代理也能用）。
+#[cfg(windows)]
+fn github_get(url: &str) -> Result<(u16, String), String> {
+    match winhttp_get(url) {
+        Ok(ok) => Ok(ok),
+        Err(winhttp_error) => curl_get(url).map_err(|curl_error| {
+            format!("{winhttp_error}；回退 curl 也失败：{curl_error}")
+        }),
+    }
+}
+
+/// Windows 10 1803 起自带的 curl.exe：回退通路，专门兼容只设了环境变量代理的环境。
+#[cfg(windows)]
+fn curl_get(url: &str) -> Result<(u16, String), String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    // 程序是 windows_subsystem = "windows" 的 GUI，直接起控制台子进程会闪出命令行黑框；
+    // CREATE_NO_WINDOW 让 curl 不分配控制台窗口，静默完成请求。
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let output = Command::new("curl.exe")
+        .args([
+            "-sS",
+            "-L",
+            "--max-time",
+            "12",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-w",
+            "\n%{http_code}",
+            url,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("起不了 curl.exe：{error}"))?;
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let (body, code) = raw.rsplit_once('\n').ok_or_else(|| "curl 响应里没有状态码".to_owned())?;
+    let status: u16 = code.trim().parse().map_err(|_| "curl 状态码不是数字".to_owned())?;
+    Ok((status, body.to_owned()))
+}
+
+/// Windows 上用系统 WinHTTP 走 HTTPS 拉 GitHub API，零新增依赖；超时与状态码都拿得到。
+#[cfg(windows)]
+fn winhttp_get(url: &str) -> Result<(u16, String), String> {
+    use windows::core::{PCWSTR, w};
+    use windows::Win32::Networking::WinHttp::*;
+
+    let (host, path) = split_https(url).ok_or_else(|| "GitHub 地址不是 HTTPS".to_owned())?;
+    let agent: Vec<u16> = format!("LANShare/{}", version_name()).encode_utf16().chain(Some(0)).collect();
+    let host_wide: Vec<u16> = host.encode_utf16().chain(Some(0)).collect();
+    let path_wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
+    let headers: Vec<u16> = "Accept: application/vnd.github+json\r\n".encode_utf16().collect();
+
+    unsafe {
+        let session = WinHttpOpen(
+            PCWSTR(agent.as_ptr()),
+            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        );
+        if session.is_null() {
+            return Err(format!("WinHttpOpen 失败：{}", windows::core::Error::from_thread()));
+        }
+        let ms = GITHUB_TIMEOUT.as_millis() as u32;
+        for option in [WINHTTP_OPTION_CONNECT_TIMEOUT, WINHTTP_OPTION_SEND_TIMEOUT, WINHTTP_OPTION_RECEIVE_TIMEOUT] {
+            let _ = WinHttpSetOption(Some(session as *const _), option, Some(&ms.to_ne_bytes()));
+        }
+        let connect = WinHttpConnect(session, PCWSTR(host_wide.as_ptr()), 443, 0);
+        if connect.is_null() {
+            let _ = WinHttpCloseHandle(session);
+            return Err(format!("WinHttpConnect 失败：{}", windows::core::Error::from_thread()));
+        }
+        let request = WinHttpOpenRequest(
+            connect,
+            w!("GET"),
+            PCWSTR(path_wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        );
+        if request.is_null() {
+            let _ = WinHttpCloseHandle(connect);
+            let _ = WinHttpCloseHandle(session);
+            return Err(format!("WinHttpOpenRequest 失败：{}", windows::core::Error::from_thread()));
+        }
+        let result = (|| -> Result<(u16, String), String> {
+            // 部分网络环境访问不到 CRL/OCSP，WinHTTP 默认会因吊销检查失败（0x80072F76）
+            // 连证书链都不往下验；只跳过吊销检查，证书链与主机名照样严格校验。
+            const SECURITY_FLAG_IGNORE_REVOCATION: u32 = 0x80;
+            let _ = WinHttpSetOption(
+                Some(request as *const _),
+                WINHTTP_OPTION_SECURITY_FLAGS,
+                Some(&SECURITY_FLAG_IGNORE_REVOCATION.to_ne_bytes()),
+            );
+            WinHttpSendRequest(request, Some(&headers), None, 0, 0, 0)
+                .map_err(|error| format!("请求发不出去：{error}"))?;
+            WinHttpReceiveResponse(request, std::ptr::null_mut())
+                .map_err(|error| format!("等不到响应：{error}"))?;
+            let mut status_text = [0u16; 32];
+            let mut length = (status_text.len() * 2) as u32;
+            let mut index = u32::MAX; // WINHTTP_NO_HEADER_INDEX
+            WinHttpQueryHeaders(
+                request,
+                WINHTTP_QUERY_STATUS_CODE,
+                PCWSTR::null(),
+                Some(status_text.as_mut_ptr() as *mut core::ffi::c_void),
+                &mut length,
+                &mut index,
+            )
+            .map_err(|error| format!("读不到状态码：{error}"))?;
+            let status: u16 = String::from_utf16_lossy(&status_text)
+                .trim_end_matches('\0')
+                .parse()
+                .map_err(|_| "状态码不是数字".to_owned())?;
+            let mut body = Vec::new();
+            loop {
+                let mut available = 0u32;
+                WinHttpQueryDataAvailable(request, &mut available)
+                    .map_err(|error| format!("响应读不完：{error}"))?;
+                if available == 0 {
+                    break;
+                }
+                let chunk = (available as usize).min(8192);
+                let mut buffer = vec![0u8; chunk];
+                let mut read = 0u32;
+                WinHttpReadData(
+                    request,
+                    buffer.as_mut_ptr() as *mut core::ffi::c_void,
+                    chunk as u32,
+                    &mut read,
+                )
+                .map_err(|error| format!("响应读不完：{error}"))?;
+                if read == 0 {
+                    break;
+                }
+                body.extend_from_slice(&buffer[..read as usize]);
+                if body.len() >= MAX_BODY {
+                    return Err("响应超过 4MB，判定为异常".to_owned());
+                }
+            }
+            Ok((status, String::from_utf8_lossy(&body).into_owned()))
+        })();
+        let _ = WinHttpCloseHandle(request);
+        let _ = WinHttpCloseHandle(connect);
+        let _ = WinHttpCloseHandle(session);
+        result
+    }
+}
+
+#[cfg(not(windows))]
+fn github_get(_url: &str) -> Result<(u16, String), String> {
+    Err("当前平台暂未实现 GitHub 更新源".to_owned())
+}
+
+/// 该不该提示、提示成什么样。与安卓 `AppUpdater.show` / `UpdateInfo.isUpgrade` 对齐：
+/// - 没有可比对的版本号（`has_code = false`）或下架的行不提；
 /// - 强更的判据是「开关开着 **且** 本地码低于 `forceUpdateMinVersion`」，单看那个布尔不够；
-/// - 「服务端码更大」还要过一道闸：这一版是不是用户之前点过「不更新」的（`skipped`）。
-///   **手动检测不看这道闸**，否则用户在「关于」里点检查会得到一句「已是最新」，而他明明拒过；
-/// - 下架的行不提。
+/// - 「远端码更大」还要过一道闸：这一版是不是用户之前点过「不更新」的（`skipped`）。
+///   **手动检测不看这道闸**，否则用户在「关于」里点检查会得到一句「已是最新」，而他明明拒过。
 pub fn decide(report: &Report, current: i64, skipped: i64, manual: bool) -> Option<Prompt> {
-    if report.deleted {
+    if report.deleted || report.version_code <= 0 {
         return None;
     }
     let force = report.force && current < report.force_min;
     let newer = report.version_code > current && (manual || report.version_code > skipped);
-    if !(newer || force) {
+    if !newer {
         return None;
     }
     Some(Prompt {
@@ -414,15 +727,17 @@ mod tests {
     /// 服务端那一行的原文形状（字段名与真实响应一致，正文截取过）。
     const ROW: &str = r#"{"createTs":1713669866000,"fileUrl":"http://fgsqw.com/release/LANShare_windows_x64_1.4.zip?device=web&type=windows","forceUpdateMinVersion":2400212,"id":38,"isForceUpdate":false,"isdel":false,"type":"release_windows_rust","updateContent":"<h1>更新：V2.0</h1><ol><li>修复一个问题</li></ol>","updateTs":1791466298000,"version":"2.0","versionCode":2601008}"#;
 
-    /// 通道名与数值码必须落在服务端那一行的编排里：`YYMM` + 三位流水。写成一个看起来
-    /// 像「2.0.0 换算出来的数」就全错了——本程序的码只剩两百万，比服务端任何一行都小。
+    /// 数值码与安卓 `versionCode` 完全一致：首位 `1` + 六位 `YYMMDD` + 两位当日序号（九位）。
     #[test]
-    fn version_code_keeps_the_original_yymm_sequence_encoding() {
-        let year_month = VERSION_CODE / 1000;
-        let sequence = VERSION_CODE % 1000;
-        assert!((24..=99).contains(&(year_month / 100)), "{VERSION_CODE} 的前两位不是年份：{year_month}");
-        assert!((1..=12).contains(&(year_month % 100)), "第 3~4 位是月份，要落在 1~12：{year_month}");
-        assert!((0..1000).contains(&sequence), "末三位是流水号：{sequence}");
+    fn version_code_matches_android_nine_digit_layout() {
+        assert!((100_000_000..=199_999_999).contains(&VERSION_CODE), "首位必须是 1：{VERSION_CODE}");
+        let rest = VERSION_CODE - 100_000_000;
+        let yymmdd = rest / 100;
+        let sequence = rest % 100;
+        assert!((24..=99).contains(&(yymmdd / 10_000)), "第 2~3 位不是年份：{yymmdd}");
+        assert!((1..=12).contains(&((yymmdd / 100) % 100)), "第 4~5 位不是月份：{yymmdd}");
+        assert!((1..=31).contains(&(yymmdd % 100)), "第 6~7 位不是日期：{yymmdd}");
+        assert!((1..=99).contains(&sequence), "末两位是当日构建序号：{sequence}");
     }
 
     /// 查询串的三个参数名一个都不能错，且 `type` 要带上 Rust 线的后缀。
@@ -453,6 +768,8 @@ mod tests {
         assert_eq!(report.force_min, 2400212);
         assert!(!report.force);
         assert!(!report.deleted);
+        assert_eq!(report.channel, CHANNEL_OFFICIAL);
+        assert!(report.has_code);
         assert_eq!(report.content, "更新：V2.0\n\n· 修复一个问题");
     }
 
@@ -515,18 +832,30 @@ mod tests {
         assert!(decide(&report, 2611001, 2612001, true).is_some());
     }
 
-    /// 强更是「开关 + 本地码低于那一道线」两个条件一起：只有开关不够，
-    /// 否则一台已经够新的机器也会被拦下来。
+    /// 强更是「远端码更大 + 开关 + 本地码低于那一道线」三个条件一起：与安卓 `isUpgrade()`
+    /// 那道闸对齐，只有开关不够，否则一台已经够新的机器也会被拦下来。
     #[test]
     fn force_needs_the_flag_and_the_local_code_under_the_minimum() {
-        let report = Report { version_code: 2611001, force: true, force_min: 2612001, ..Default::default() };
-        let prompt = decide(&report, 2611001, -1, false).expect("强更时即使同号也要提");
+        let report = Report { version_code: 2612001, has_code: true, force: true, force_min: 2613001, ..Default::default() };
+        let prompt = decide(&report, 2611001, -1, false).expect("强更时应挂出提示");
         assert!(prompt.force);
-        // 已经高过那道线：这次不算强更
-        let fresh = Report { version_code: 2611001, force: true, force_min: 2600000, ..Default::default() };
-        assert!(decide(&fresh, 2611001, -1, false).is_none());
-        // 只有开关没有那条线（`force_min` 为 0）也不算
-        assert!(decide(&Report { version_code: 2611001, force: true, ..Default::default() }, 2611001, -1, false).is_none());
+        // 已经高过那道线：这次不算强更，但普通更新仍会提
+        let fresh = Report { version_code: 2612001, has_code: true, force: true, force_min: 2600000, ..Default::default() };
+        assert!(!decide(&fresh, 2611001, -1, false).unwrap().force);
+        // 只有开关没有那条线（`force_min` 为 0）也不算强更
+        let no_min = Report { version_code: 2612001, has_code: true, force: true, ..Default::default() };
+        assert!(!decide(&no_min, 2611001, -1, false).unwrap().force);
+        // 远端码不比本地大：即使标了强更也不提
+        let same = Report { version_code: 2611001, has_code: true, force: true, force_min: 2613001, ..Default::default() };
+        assert!(decide(&same, 2611001, -1, true).is_none());
+    }
+
+    /// GitHub 发布没有可比对的版本号时，不弹窗也不假装比过（安卓 ST_NO_CODE / ST_NO_RELEASE）。
+    #[test]
+    fn a_release_without_version_code_is_never_shown() {
+        let report = Report { channel: CHANNEL_GITHUB, version_code: -1, version: "v2.2.1".to_owned(), ..Default::default() };
+        assert!(!report.has_code);
+        assert!(decide(&report, 126122801, -1, true).is_none());
     }
 
     /// 拒过的那条记录由「不更新」写回配置，得带上服务端那一行的码。
@@ -592,5 +921,78 @@ mod tests {
     fn an_unclosed_tag_does_not_panic() {
         assert_eq!(html_to_text("<p>前半段<b>后半段"), "前半段后半段");
         assert_eq!(html_to_text(""), "");
+    }
+
+    /// GitHub 安装包文件名尾段的九位码：zip / setup 两种命名都认，旧命名和无关扩展名不认。
+    #[test]
+    fn asset_version_code_reads_the_nine_digit_tail() {
+        assert_eq!(parse_asset_version_code("LANShare-RS-2.2.2-dev_126122801-win64.zip"), 126122801);
+        assert_eq!(parse_asset_version_code("LANShare-RS-2.2.2-dev_126122801-windows-x86_64-setup.exe"), 126122801);
+        assert_eq!(parse_asset_version_code("LANShare-RS-2.2.2-dev_126122801-setup.exe"), 126122801);
+        assert_eq!(parse_asset_version_code("LANShare-RS-v2.2.1-win64.zip"), -1);
+        assert_eq!(parse_asset_version_code("LANShare-RS-v2.2.1-windows-x86_64-setup.exe"), -1);
+        assert_eq!(parse_asset_version_code("LANShare_1.4.2_dev_126122602.apk"), -1);
+        assert_eq!(parse_asset_version_code("readme.md"), -1);
+    }
+
+    /// HTTPS 拆主机与路径：查询串要一并带进 WinHTTP 请求。
+    #[test]
+    fn split_https_keeps_host_and_query() {
+        assert_eq!(
+            split_https(GITHUB_API),
+            Some(("api.github.com", "repos/fgsq-team/LANShare-PC-Rust/releases?per_page=20"))
+        );
+        assert_eq!(split_https("http://lanshares.com/get_version"), None);
+    }
+
+    /// Release 列表里挑名字带得出 versionCode 的最大那个，跳过 draft 和无码旧资产。
+    #[test]
+    fn pick_github_chooses_the_largest_coded_asset() {
+        let json = r#"[
+            {"draft":true,"tag_name":"v9.9.9","html_url":"https://github.com/draft","assets":[
+                {"name":"LANShare-RS-9.9.9_199999999.zip","browser_download_url":"https://github.com/draft.zip","size":99}]},
+            {"tag_name":"v2.2.2-dev","html_url":"https://github.com/v222","body":"1. 新功能","assets":[
+                {"name":"LANShare-RS-v2.2.2-dev_126122801-win64.zip","browser_download_url":"https://github.com/old.zip","size":10},
+                {"name":"LANShare-RS-2.2.2-dev_126122802.zip","browser_download_url":"https://github.com/new.zip","size":12345},
+                {"name":"LANShare-RS-2.2.2-dev_126122802-setup.exe","browser_download_url":"https://github.com/setup.exe","size":23456},
+                {"name":"readme.md","browser_download_url":"https://github.com/readme","size":1}]}
+        ]"#;
+        let releases: Vec<GhRelease> = serde_json::from_str(json).unwrap();
+        let mut report = Report { channel: CHANNEL_GITHUB, version_code: -1, size: -1, ..Default::default() };
+        pick_github(&mut report, &releases);
+        assert!(report.has_code);
+        assert_eq!(report.version_code, 126122802, "同码时 zip 在前，取到的仍是最大码");
+        assert_eq!(report.file_url, "https://github.com/new.zip");
+        assert_eq!(report.version, "v2.2.2-dev");
+        assert_eq!(report.content, "1. 新功能");
+        assert_eq!(report.page_url, "https://github.com/v222");
+        assert!(!report.force, "GitHub 渠道没有强更");
+        assert!(decide(&report, VERSION_CODE, -1, false).is_some());
+    }
+
+    /// 端到端：真走 WinHTTP 拉一次 GitHub Release 列表。
+    ///
+    /// `#[ignore]`：会出网并占匿名接口额度，只在排查 GitHub 更新源时手动跑一次。
+    #[test]
+    #[ignore = "会访问 GitHub 匿名接口"]
+    fn github_api_reaches_release_list() {
+        let (status, body) = github_get(GITHUB_API).expect("WinHTTP 请求失败");
+        assert_eq!(status, 200, "HTTP {status}：{}", &body[..body.len().min(200)]);
+        let releases: Vec<GhRelease> = serde_json::from_str(body.trim()).expect("返回不是 Release 数组");
+        println!("GitHub 返回 {} 条 Release，最新 tag={:?}", releases.len(), releases.first().and_then(|r| r.tag_name.as_deref()));
+    }
+
+    /// 全是旧命名资产时按「无可比对版本号」收场，不拿 tag 或发布时间猜。
+    #[test]
+    fn pick_github_without_coded_assets_has_no_code() {
+        let json = r#"[{"tag_name":"v2.2.1","html_url":"https://github.com/v221","body":"旧版","assets":[
+            {"name":"LANShare-RS-v2.2.1-win64.zip","browser_download_url":"https://github.com/old.zip","size":10}]}]"#;
+        let releases: Vec<GhRelease> = serde_json::from_str(json).unwrap();
+        let mut report = Report { channel: CHANNEL_GITHUB, version_code: -1, size: -1, ..Default::default() };
+        pick_github(&mut report, &releases);
+        assert!(!report.has_code);
+        assert_eq!(report.version_code, -1);
+        assert_eq!(report.version, "v2.2.1");
+        assert_eq!(report.page_url, "https://github.com/v221");
     }
 }

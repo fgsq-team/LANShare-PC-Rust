@@ -28,7 +28,7 @@ fn main() {
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("构建脚本总能拿到清单目录");
     let manifest = Path::new(&manifest_dir).join("Cargo.toml");
     let text = std::fs::read_to_string(&manifest).unwrap_or_else(|error| panic!("读不了清单 {manifest:?}：{error}"));
-    let code = version_code(&text).unwrap_or_else(|| panic!("{manifest:?} 里没读到可用的版本号，要长这样：\n{VERSION_TABLE}\n{VERSION_KEY} = 2611001（纯数字）"));
+    let code = version_code(&text).unwrap_or_else(|| panic!("{manifest:?} 里没读到可用的版本号，要长这样：\n{VERSION_TABLE}\n{VERSION_KEY} = 126122801（纯数字）"));
     println!("cargo:rustc-env=LANSHARE_VERSION_CODE={code}");
 
     #[cfg(windows)]

@@ -235,8 +235,9 @@ impl Pump {
                 self.tray.quit();
             }
             Msg::SaveSettings => {
-                // 先记下改动前的常驻开关：它是构建期声明，动了就得提醒用户重启。
+                // 先记下改动前的常驻开关与更新渠道：前者动了要提醒重启，后者动了要立刻按新渠道查一次。
                 let prev_hide = self.state.borrow().settings().hide_on_close;
+                let prev_channel = self.state.borrow().engine().config().update_channel;
                 let draft = ui.read_form(&self.state.borrow());
                 // `apply_settings` 的写借用必须在 `match` 之前结束：match 的 scrutinee
                 // 临时值会活到整条语句结束，而成功分支里要 `apply_theme`（读借用）、
@@ -257,6 +258,11 @@ impl Pump {
                         } else {
                             ctx.toast_ok("设置已保存");
                         }
+                        // 对齐安卓 SettingActivity：选完「更新渠道」保存后立刻按新渠道检查一次，
+                        // 不用等下次启动或去「关于」里再点。
+                        if prev_channel != draft.config.update_channel {
+                            self.spawn_update_check(true);
+                        }
                     }
                     Err(error) => {
                         ctx.toast_err(&error);
@@ -272,6 +278,14 @@ impl Pump {
             Msg::Refresh => self.state.borrow_mut().refresh(),
             Msg::Copy(text) => {
                 copy_text(ctx, &text);
+            }
+            Msg::CopyFile(path) => {
+                // 与「打开」同理：菜单项建得早，点下去时文件可能已被移走或删掉。
+                if path.exists() {
+                    copy_file(ctx, &path);
+                } else {
+                    ctx.toast_err("文件不存在或已经被删除");
+                }
             }
             Msg::OpenAccessDetail => {
                 // 明细按点开这一刻现算：横幅那份是上一次状态边界时算的，留着只会越看越旧
@@ -325,6 +339,24 @@ fn copy_text(ctx: &mut EventCtx, text: &str) -> bool {
         }
         Err(error) => {
             crate::utils::trace_log::trace(&format!("复制文本失败：{error}"));
+            ctx.toast_err(format!("复制失败：{error}"));
+            false
+        }
+    }
+}
+
+/// 把文件/文件夹路径写进剪贴板（`CF_HDROP`），与 `copy_text` 一样如实播报结果。
+///
+/// 传的是 `std::slice::from_ref`：只复制当前这一条气泡对应的那一份，不会把同目录别的文件带出去。
+fn copy_file(ctx: &mut EventCtx, path: &std::path::Path) -> bool {
+    let paths = [path.to_path_buf()];
+    match crate::utils::clipboard::set_files(&paths) {
+        Ok(()) => {
+            ctx.toast_ok("已复制文件到剪贴板");
+            true
+        }
+        Err(error) => {
+            crate::utils::trace_log::trace(&format!("复制文件失败：{error}"));
             ctx.toast_err(format!("复制失败：{error}"));
             false
         }

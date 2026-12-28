@@ -281,6 +281,7 @@ pub fn bubble_menu(bubble: &Bubble, tx: &Sender<Msg>) -> Vec<MenuItem> {
             MenuAction::Resend => Msg::Resend(id),
             MenuAction::Open => Msg::OpenFile(bubble.path.clone()),
             MenuAction::OpenPath => Msg::OpenPath(bubble.path.clone()),
+            MenuAction::CopyFile => Msg::CopyFile(bubble.path.clone()),
             MenuAction::CopyText => Msg::Copy(bubble.text.clone()),
             MenuAction::FreeCopyText => Msg::FreeCopyText(bubble.text.clone()),
             MenuAction::Delete => Msg::DeleteMessage(bubble.id),
